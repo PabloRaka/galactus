@@ -11,3 +11,8 @@ eval_bundle/
 # Local setup
 CLAUDE.md
 wandb/
+
+# Rust build artifacts & local benchmark data
+rust_dataloader/target/
+data/
+reports/*.pdf
