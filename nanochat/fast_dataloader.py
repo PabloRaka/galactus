@@ -232,5 +232,11 @@ class PretokDataLoader:
             self.lib.nanochat_pretok_loader_free(self._handle)
             self._handle = None
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
     def __del__(self):
         self.close()

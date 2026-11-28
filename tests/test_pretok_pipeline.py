@@ -92,13 +92,15 @@ def test_oracle_parity_world1():
             x64, y64, _ = next(pc_loader_i64)
             x32, y32, _ = next(pc_loader_i32)
 
-            if not (torch.equal(py_x, x64) and torch.equal(py_y, y64)):
-                diff = (py_x != x64).nonzero(as_tuple=False)[0].tolist()
+            assert py_x.dtype == torch.int32 and x32.dtype == torch.int32
+            py_x_i64 = py_x.long()
+            if not (torch.equal(py_x_i64, x64) and torch.equal(py_y, y64)):
+                diff = (py_x_i64 != x64).nonzero(as_tuple=False)[0].tolist()
                 raise AssertionError(
                     f"Oracle mismatch (i64) at batch={b_idx} coord={diff}: "
-                    f"py={py_x[diff[0], diff[1]].item()} vs pc={x64[diff[0], diff[1]].item()}"
+                    f"py={py_x_i64[diff[0], diff[1]].item()} vs pc={x64[diff[0], diff[1]].item()}"
                 )
-            assert torch.equal(py_x, x32.long()), f"i32 inputs mismatch at batch={b_idx}"
+            assert torch.equal(py_x_i64, x32.long()), f"i32 inputs mismatch at batch={b_idx}"
             assert torch.equal(py_y, y32), f"i32 targets mismatch at batch={b_idx}"
     finally:
         pc_loader_i64.close()

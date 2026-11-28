@@ -13,6 +13,7 @@ python -m scripts.base_train --depth=4 --max-seq-len=512 --device-batch-size=1 -
 
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+import base64
 import gc
 import json
 import time
@@ -21,7 +22,6 @@ import argparse
 from dataclasses import asdict
 from contextlib import contextmanager
 
-import wandb
 import torch
 import torch.distributed as dist
 
@@ -77,6 +77,8 @@ parser.add_argument("--core-metric-max-per-task", type=int, default=500, help="e
 parser.add_argument("--sample-every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
 parser.add_argument("--indonesian-ratio", type=float, default=0.30, help="ratio of Indonesian corpus in pretraining stream (default: 0.30, 0.0 to disable)")
+parser.add_argument("--pretok-dir", type=str, default=None, help="directory of Pattern C pre-tokenized .tok.bin/.tok.idx shards (enables Rust PretokDataLoader)")
+parser.add_argument("--pretok-shuffle-seed", type=int, default=42, help="deterministic Feistel shuffle seed for PretokDataLoader (-1 = sequential)")
 
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
@@ -100,7 +102,11 @@ print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
 
 # wandb logging init
 use_dummy_wandb = args.run == "dummy" or not master_process
-wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", name=args.run, config=user_config)
+if use_dummy_wandb:
+    wandb_run = DummyWandb()
+else:
+    import wandb
+    wandb_run = wandb.init(project="nanochat", name=args.run, config=user_config)
 
 # Flash Attention status
 from nanochat.flash_attention import ATTENTION_BACKEND, USE_FA3, USE_FA2, IS_ROCM, HAS_FA3, HAS_FA2
@@ -327,21 +333,61 @@ if scaler is not None:
 
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
-if args.indonesian_ratio > 0:
-    if list_parquet_files(INDONESIAN_DATA_DIR):
-        print0(f"Pretraining Language Mixture: ClimbMix ({1.0 - args.indonesian_ratio:.1%}) + Indonesian ({args.indonesian_ratio:.1%})")
-    else:
-        print0(f"Warning: --indonesian-ratio={args.indonesian_ratio:.2f} requested, but no parquet files found in {INDONESIAN_DATA_DIR}; falling back to ClimbMix only.")
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
-    tokenizer, args.device_batch_size, args.max_seq_len, split="train",
-    device=device, resume_state_dict=dataloader_resume_state_dict,
-    indonesian_ratio=args.indonesian_ratio,
-)
-build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
-    tokenizer, args.device_batch_size, args.max_seq_len, split="val",
-    device=device, indonesian_ratio=args.indonesian_ratio,
-)
+if args.pretok_dir:
+    from nanochat.fast_dataloader import PretokDataLoader
+    print0(f"Using Pattern C Rust PretokDataLoader from {args.pretok_dir} (shuffle_seed={args.pretok_shuffle_seed})")
+    if args.indonesian_ratio > 0:
+        print0("Note: --pretok-dir reads offline pre-tokenized shards directly; runtime --indonesian-ratio mixing is bypassed.")
+    resume_doc_cursor = dataloader_resume_state_dict.get("doc_cursor", 0) if dataloader_resume_state_dict else 0
+    resume_epoch = dataloader_resume_state_dict.get("epoch", 1) if dataloader_resume_state_dict else 1
+    train_loader = PretokDataLoader(
+        pretok_dir=args.pretok_dir,
+        B=args.device_batch_size,
+        T=args.max_seq_len,
+        split="train",
+        device=device,
+        ddp_rank=ddp_rank,
+        ddp_world_size=ddp_world_size,
+        resume_doc_cursor=resume_doc_cursor,
+        resume_epoch=resume_epoch,
+        shuffle_seed=args.pretok_shuffle_seed,
+    )
+    if resuming and dataloader_resume_state_dict and "pretok_snapshot_b64" in dataloader_resume_state_dict:
+        train_loader.load_state(base64.b64decode(dataloader_resume_state_dict["pretok_snapshot_b64"]))
+        print0("Restored exact PretokDataLoader binary snapshot from checkpoint")
+
+    def build_val_loader():
+        val_pretok = PretokDataLoader(
+            pretok_dir=args.pretok_dir,
+            B=args.device_batch_size,
+            T=args.max_seq_len,
+            split="val",
+            device=device,
+            ddp_rank=ddp_rank,
+            ddp_world_size=ddp_world_size,
+            shuffle_seed=-1,
+        )
+        try:
+            for vx, vy, _ in val_pretok:
+                yield vx, vy
+        finally:
+            val_pretok.close()
+else:
+    if args.indonesian_ratio > 0:
+        if list_parquet_files(INDONESIAN_DATA_DIR):
+            print0(f"Pretraining Language Mixture: ClimbMix ({1.0 - args.indonesian_ratio:.1%}) + Indonesian ({args.indonesian_ratio:.1%})")
+        else:
+            print0(f"Warning: --indonesian-ratio={args.indonesian_ratio:.2f} requested, but no parquet files found in {INDONESIAN_DATA_DIR}; falling back to ClimbMix only.")
+    train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        tokenizer, args.device_batch_size, args.max_seq_len, split="train",
+        device=device, resume_state_dict=dataloader_resume_state_dict,
+        indonesian_ratio=args.indonesian_ratio,
+    )
+    build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
+        tokenizer, args.device_batch_size, args.max_seq_len, split="val",
+        device=device, indonesian_ratio=args.indonesian_ratio,
+    )
 x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
 
 # -----------------------------------------------------------------------------
@@ -434,8 +480,12 @@ while True:
         model.eval()
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
-        with disable_fp8(model):
-            val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+        try:
+            with disable_fp8(model):
+                val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+        finally:
+            if hasattr(val_loader, "close"):
+                val_loader.close()
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
@@ -489,6 +539,9 @@ while True:
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
+        saved_dataloader_state = dict(dataloader_state_dict)
+        if hasattr(train_loader, "save_state"):
+            saved_dataloader_state["pretok_snapshot_b64"] = base64.b64encode(train_loader.save_state()).decode("ascii")
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -502,7 +555,7 @@ while True:
                 "device_batch_size": args.device_batch_size,
                 "max_seq_len": args.max_seq_len,
                 "total_batch_size": total_batch_size,
-                "dataloader_state_dict": dataloader_state_dict,
+                "dataloader_state_dict": saved_dataloader_state,
                 "loop_state": { # all loop state (other than step) so that we can resume training
                     "min_val_bpb": min_val_bpb,
                     "smooth_train_loss": smooth_train_loss,
@@ -577,7 +630,10 @@ while True:
         eta_str = f" | eta: {eta_seconds/60:.1f}m"
     else:
         eta_str = ""
-    epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
+    if "doc_cursor" in dataloader_state_dict:
+        epoch = f"{dataloader_state_dict['epoch']} doc: {dataloader_state_dict['doc_cursor']}"
+    else:
+        epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
     print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
     if step % 100 == 0:
         log_data = {
@@ -614,5 +670,7 @@ if val_bpb is not None:
     print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
 
 # cleanup
+if hasattr(train_loader, "close"):
+    train_loader.close()
 wandb_run.finish() # wandb run finish
 compute_cleanup()

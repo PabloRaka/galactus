@@ -68,8 +68,9 @@ def assert_loaders_match(name, py_loader, rs_loader, num_batches):
     for batch_idx in range(num_batches):
         py_x, py_y, py_state = next(py_loader)
         rs_x, rs_y, rs_state = next(rs_loader)
-        if not (torch.equal(py_x, rs_x) and torch.equal(py_y, rs_y) and py_state == rs_state):
-            report_divergence(name, batch_idx, py_x, rs_x, py_y, rs_y, py_state, rs_state)
+        py_x_cmp = py_x.long() if py_x.dtype != rs_x.dtype else py_x
+        if not (torch.equal(py_x_cmp, rs_x) and torch.equal(py_y, rs_y) and py_state == rs_state):
+            report_divergence(name, batch_idx, py_x_cmp, rs_x, py_y, rs_y, py_state, rs_state)
 
 
 def test_bit_exact_parity_gpt2():
