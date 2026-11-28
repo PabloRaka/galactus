@@ -32,6 +32,11 @@ def _load_rust_pretok_lib():
         )
 
     lib = ctypes.CDLL(lib_path)
+    if not hasattr(lib, "nanochat_pretok_loader_new"):
+        raise RuntimeError(
+            f"Loaded {lib_path}, but Pattern C symbol 'nanochat_pretok_loader_new' is missing (stale build). "
+            "Rebuild it with: cargo build --release (inside rust_dataloader/)"
+        )
 
     lib.nanochat_pretok_loader_new.argtypes = [
         ctypes.c_char_p,   # dir_ptr

@@ -11,12 +11,17 @@ import os
 import sys
 import torch
 
+try:
+    import pytest
+except ImportError:
+    pytest = None
+
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
-from nanochat.fast_dataloader import PretokDataLoader
+from nanochat.fast_dataloader import PretokDataLoader, _load_rust_pretok_lib
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.tokenizer import RustBPETokenizer
 
@@ -24,7 +29,27 @@ BENCH_SHARDS_DIR = os.path.join(ROOT_DIR, "data", "bench_shards")
 PRETOK_SHARDS_DIR = os.path.join(ROOT_DIR, "data", "pretok_shards")
 
 
+def _require_pretok_env(need_bench_shards=False):
+    try:
+        _load_rust_pretok_lib()
+    except (FileNotFoundError, RuntimeError) as e:
+        if pytest is not None:
+            pytest.skip(str(e))
+        raise
+    if not os.path.isdir(PRETOK_SHARDS_DIR):
+        msg = f"Pretokenized shards not found at {PRETOK_SHARDS_DIR}"
+        if pytest is not None:
+            pytest.skip(msg)
+        raise FileNotFoundError(msg)
+    if need_bench_shards and not os.path.isdir(BENCH_SHARDS_DIR):
+        msg = f"Benchmark parquet shards not found at {BENCH_SHARDS_DIR}"
+        if pytest is not None:
+            pytest.skip(msg)
+        raise FileNotFoundError(msg)
+
+
 def test_oracle_parity_world1():
+    _require_pretok_env(need_bench_shards=True)
     tok = RustBPETokenizer.from_pretrained("gpt2")
     py_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
         tokenizer=tok,
@@ -81,6 +106,7 @@ def test_oracle_parity_world1():
 
 
 def test_dynamic_max_seq_len():
+    _require_pretok_env()
     tok = RustBPETokenizer.from_pretrained("gpt2")
     bos = tok.get_bos_token_id()
     vocab_size = tok.get_vocab_size()
@@ -106,6 +132,7 @@ def test_dynamic_max_seq_len():
 
 
 def test_multirank_ddp_disjointness():
+    _require_pretok_env()
     tok = RustBPETokenizer.from_pretrained("gpt2")
     bos = tok.get_bos_token_id()
 
@@ -161,6 +188,7 @@ def test_multirank_ddp_disjointness():
 
 
 def test_exact_snapshot_resume():
+    _require_pretok_env()
     loader = PretokDataLoader(
         pretok_dir=PRETOK_SHARDS_DIR,
         B=4,
@@ -201,6 +229,7 @@ def test_exact_snapshot_resume():
 
 
 def test_cuda_int32_vs_int64_gpt_parity():
+    _require_pretok_env()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     tok = RustBPETokenizer.from_pretrained("gpt2")
     cfg = GPTConfig(

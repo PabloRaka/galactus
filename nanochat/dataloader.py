@@ -30,42 +30,53 @@ from nanochat.common import get_dist_info
 from nanochat.dataset import list_parquet_files, INDONESIAN_DATA_DIR
 
 
-def _document_batches(split, resume_state_dict, tokenizer_batch_size, indonesian_ratio=0.0, data_dir=None):
+def _document_batches(split, resume_state_dict, tokenizer_batch_size, indonesian_ratio=0.0, data_dir=None, mix_seed=42):
     """
     Infinite iterator over document batches (list of text strings) from parquet files.
 
     Supports single-source ClimbMix or bilingual mixture with Indonesian corpus.
-    Handles DDP sharding and approximate resume. Each yield is (text_batch, (pq_idx, rg_idx, epoch))
-    where text_batch is a list of document strings, indices track position for resumption,
-    and epoch counts how many times we've cycled through the dataset (starts at 1).
+    Handles DDP sharding and approximate resume. Each yield is (text_batch, state_dict)
+    where text_batch is a list of document strings and state_dict tracks shard/row-group
+    cursor positions for resumption.
     """
+    assert 0.0 <= indonesian_ratio <= 1.0, "indonesian_ratio must be in [0.0, 1.0]"
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
 
     warn_on_legacy = ddp_rank == 0 and split == "train" and data_dir is None
     climb_paths = list_parquet_files(data_dir=data_dir, warn_on_legacy=warn_on_legacy)
     assert len(climb_paths) != 0, "No dataset parquet files found, did you run dataset.py?"
-    climb_paths = climb_paths[:-1] if split == "train" else climb_paths[-1:]
+    climb_paths = (climb_paths[:-1] if len(climb_paths) > 1 else climb_paths) if split == "train" else climb_paths[-1:]
 
     indo_paths = list_parquet_files(INDONESIAN_DATA_DIR) if indonesian_ratio > 0.0 else []
     if indo_paths:
-        indo_paths = indo_paths[:-1] if (split == "train" and len(indo_paths) > 1) else indo_paths
+        indo_paths = (indo_paths[:-1] if len(indo_paths) > 1 else indo_paths) if split == "train" else indo_paths[-1:]
 
     resume_pq_idx = resume_state_dict["pq_idx"] if resume_state_dict is not None else 0
     resume_rg_idx = resume_state_dict["rg_idx"] if resume_state_dict is not None else None
     resume_epoch = resume_state_dict.get("epoch", 1) if resume_state_dict is not None else 1
-    first_pass = True
-    pq_idx = resume_pq_idx
-    epoch = resume_epoch
 
-    # Single-stream generator for a list of parquet files
-    def make_stream(paths):
-        p_idx = 0
-        ep = 1
+    # Single-stream generator for a list of parquet files with DDP + resume support
+    def make_stream(paths, init_pq_idx=0, init_rg_idx=None, init_epoch=1):
+        first_pass = True
+        resume_rg = init_rg_idx
+        ep = init_epoch
         while True:
+            p_idx = init_pq_idx if first_pass else 0
+            if first_pass and p_idx >= len(paths):
+                p_idx = 0
+                ep += 1
             while p_idx < len(paths):
                 filepath = paths[p_idx]
                 pf = pq.ParquetFile(filepath)
-                rg_idx = ddp_rank
+                if first_pass and (resume_rg is not None) and (p_idx == init_pq_idx):
+                    base_idx = (resume_rg // ddp_world_size) + 1
+                    rg_idx = base_idx * ddp_world_size + ddp_rank
+                    resume_rg = None
+                    if rg_idx >= pf.num_row_groups:
+                        p_idx += 1
+                        continue
+                else:
+                    rg_idx = ddp_rank
                 while rg_idx < pf.num_row_groups:
                     rg = pf.read_row_group(rg_idx)
                     col_name = "text" if "text" in rg.column_names else rg.column_names[0]
@@ -75,47 +86,42 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size, indonesian
                         yield batch[i:i+tokenizer_batch_size], (p_idx, rg_idx, ep)
                     rg_idx += ddp_world_size
                 p_idx += 1
-            p_idx = 0
+            first_pass = False
+            resume_rg = None
             ep += 1
 
     if not indo_paths or indonesian_ratio <= 0.0:
-        # Pure ClimbMix stream with exact resume support
-        while True:
-            pq_idx = resume_pq_idx if first_pass else 0
-            while pq_idx < len(climb_paths):
-                filepath = climb_paths[pq_idx]
-                pf = pq.ParquetFile(filepath)
-                if first_pass and (resume_rg_idx is not None) and (pq_idx == resume_pq_idx):
-                    base_idx = resume_rg_idx // ddp_world_size
-                    base_idx += 1
-                    rg_idx = base_idx * ddp_world_size + ddp_rank
-                    if rg_idx >= pf.num_row_groups:
-                        pq_idx += 1
-                        continue
-                    resume_rg_idx = None
-                else:
-                    rg_idx = ddp_rank
-                while rg_idx < pf.num_row_groups:
-                    rg = pf.read_row_group(rg_idx)
-                    col_name = "text" if "text" in rg.column_names else rg.column_names[0]
-                    batch = rg.column(col_name).to_pylist()
-                    batch = [str(x) for x in batch if x]
-                    for i in range(0, len(batch), tokenizer_batch_size):
-                        yield batch[i:i+tokenizer_batch_size], (pq_idx, rg_idx, epoch)
-                    rg_idx += ddp_world_size
-                pq_idx += 1
-            first_pass = False
-            epoch += 1
+        for batch, (p_idx, rg_idx, ep) in make_stream(climb_paths, resume_pq_idx, resume_rg_idx, resume_epoch):
+            yield batch, {"pq_idx": p_idx, "rg_idx": rg_idx, "epoch": ep}
     else:
-        # Bilingual mixture stream
-        climb_gen = make_stream(climb_paths)
-        indo_gen = make_stream(indo_paths)
-        climb_weight = max(0.0, 1.0 - indonesian_ratio)
-        weights = [climb_weight, indonesian_ratio]
+        indo_pq_idx = resume_state_dict.get("indo_pq_idx", 0) if resume_state_dict is not None else 0
+        indo_rg_idx = resume_state_dict.get("indo_rg_idx", None) if resume_state_dict is not None else None
+        indo_epoch = resume_state_dict.get("indo_epoch", 1) if resume_state_dict is not None else 1
+        mix_step = resume_state_dict.get("mix_step", 0) if resume_state_dict is not None else 0
+
+        climb_state = [resume_pq_idx, resume_rg_idx, resume_epoch]
+        indo_state = [indo_pq_idx, indo_rg_idx, indo_epoch]
+        climb_gen = make_stream(climb_paths, *climb_state)
+        indo_gen = make_stream(indo_paths, *indo_state)
 
         while True:
-            chosen_gen = random.choices([climb_gen, indo_gen], weights=weights, k=1)[0]
-            yield next(chosen_gen)
+            use_indo = random.Random(f"{mix_seed}:{mix_step}").random() < indonesian_ratio
+            mix_step += 1
+            if use_indo:
+                batch, pos = next(indo_gen)
+                indo_state[0], indo_state[1], indo_state[2] = pos
+            else:
+                batch, pos = next(climb_gen)
+                climb_state[0], climb_state[1], climb_state[2] = pos
+            yield batch, {
+                "pq_idx": climb_state[0],
+                "rg_idx": climb_state[1],
+                "epoch": climb_state[2],
+                "indo_pq_idx": indo_state[0],
+                "indo_rg_idx": indo_state[1],
+                "indo_epoch": indo_state[2],
+                "mix_step": mix_step,
+            }
 
 
 _TOKENIZER_BLOB_CACHE = {}
@@ -299,7 +305,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split,
     tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None,
-    buffer_size=1000, indonesian_ratio=0.0, data_dir=None, backend=None, shuffle_seed=-1
+    buffer_size=1000, indonesian_ratio=0.0, data_dir=None, backend=None, shuffle_seed=-1, mix_seed=42
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping and optional Indonesian bilingual support.
@@ -329,14 +335,14 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         return
 
     row_capacity = T + 1
-    batches = _document_batches(split, resume_state_dict, tokenizer_batch_size, indonesian_ratio=indonesian_ratio, data_dir=data_dir)
+    batches = _document_batches(split, resume_state_dict, tokenizer_batch_size, indonesian_ratio=indonesian_ratio, data_dir=data_dir, mix_seed=mix_seed)
     bos_token = tokenizer.get_bos_token_id()
     doc_buffer = []
-    pq_idx, rg_idx, epoch = 0, 0, 1
+    last_state = {"pq_idx": 0, "rg_idx": 0, "epoch": 1}
 
     def refill_buffer():
-        nonlocal pq_idx, rg_idx, epoch
-        doc_batch, (pq_idx, rg_idx, epoch) = next(batches)
+        nonlocal last_state
+        doc_batch, last_state = next(batches)
         token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
         for tokens in token_lists:
             doc_buffer.append(tokens)
@@ -382,7 +388,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
 
-        state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
+        state_dict = dict(last_state)
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
         yield inputs, targets, state_dict
 

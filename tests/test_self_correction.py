@@ -23,10 +23,12 @@ except ImportError:
         try:
             call = json.loads(tool_call_json)
         except (json.JSONDecodeError, TypeError):
-            return None
+            return "[error] Invalid JSON payload in tool call"
+        if not isinstance(call, dict):
+            return "[error] Tool call payload must be a JSON object"
         name = call.get("name")
         if name not in TOOL_REGISTRY:
-            return None
+            return f"[error] Unknown tool: '{name}'"
         return TOOL_REGISTRY[name](call)
 
 
@@ -40,12 +42,13 @@ def test_rowstate_initialization():
 
 def test_dispatch_tool_call_unknown():
     res = dispatch_tool_call('{"name": "non_existent_tool"}')
-    assert res is None
+    assert isinstance(res, str) and res.startswith("[error]")
+    assert "Unknown tool" in res
 
 
 def test_dispatch_tool_call_malformed():
     res = dispatch_tool_call('not a valid json')
-    assert res is None
+    assert isinstance(res, str) and res.startswith("[error]")
 
 
 def test_self_correction_cycle_detection_logic():

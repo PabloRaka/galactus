@@ -21,7 +21,7 @@ from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_model, load_optimizer_state
 from nanochat.loss_eval import evaluate_bpb
 import torch.distributed as dist
-from nanochat.flash_attention import HAS_FA3
+from nanochat.flash_attention import ATTENTION_BACKEND, USE_FA3, USE_FA2, IS_ROCM
 from nanochat.engine import Engine
 from scripts.chat_eval import run_chat_eval
 
@@ -93,8 +93,13 @@ use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-sft", name=args.run, config=user_config)
 
 # Flash Attention status
-if not HAS_FA3:
-    print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback. Training will be less efficient.")
+print0(f"Attention Engine: {ATTENTION_BACKEND}")
+if USE_FA3 or USE_FA2:
+    print0(f"✓ Using {ATTENTION_BACKEND}: high performance GPU kernel active.")
+elif IS_ROCM:
+    print0("✓ Using AMD ROCm SDPA: automatically dispatches to AMD Composable Kernel (CK) FlashAttention.")
+else:
+    print0("Note: SDPA fallback active (Flash Attention 2/3 not available).")
 
 # Load the model and tokenizer
 model, tokenizer, meta = load_model("base", device, phase="train", model_tag=args.model_tag, step=args.model_step)

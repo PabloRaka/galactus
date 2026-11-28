@@ -11,8 +11,6 @@ import os
 import argparse
 import time
 import requests
-import json
-import urllib.request
 import pyarrow.parquet as pq
 from multiprocessing import Pool
 
@@ -108,6 +106,39 @@ def parquets_iter_batched(split="train", start=0, step=1, data_dir=None):
 # -----------------------------------------------------------------------------
 # Download functions
 
+def _download_url_with_retry(url, filepath, label=None, max_attempts=5, timeout=30, headers=None):
+    """Stream a URL to disk via a temporary file with exponential-backoff retries."""
+    name = label or os.path.basename(filepath)
+    temp_path = filepath + ".tmp"
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = requests.get(url, stream=True, timeout=timeout, headers=headers)
+            response.raise_for_status()
+            with open(temp_path, 'wb') as f:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):  # 1MB chunks
+                    if chunk:
+                        f.write(chunk)
+            os.replace(temp_path, filepath)
+            print(f"Successfully downloaded {name}")
+            return True
+        except (requests.RequestException, IOError) as e:
+            print(f"Attempt {attempt}/{max_attempts} failed for {name}: {e}")
+            for path in [temp_path, filepath]:
+                if os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            if attempt < max_attempts:
+                wait_time = 2 ** attempt
+                print(f"Waiting {wait_time} seconds before retry...")
+                time.sleep(wait_time)
+            else:
+                print(f"Failed to download {name} after {max_attempts} attempts")
+                return False
+    return False
+
+
 def download_single_file(index):
     """ Downloads a single ClimbMix file index, with some backoff """
     filename = index_to_filename(index)
@@ -118,66 +149,43 @@ def download_single_file(index):
 
     url = f"{BASE_URL}/{filename}"
     print(f"Downloading {filename}...")
-
-    max_attempts = 5
-    for attempt in range(1, max_attempts + 1):
-        try:
-            response = requests.get(url, stream=True, timeout=30)
-            response.raise_for_status()
-            temp_path = filepath + ".tmp"
-            with open(temp_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=1024 * 1024):  # 1MB chunks
-                    if chunk:
-                        f.write(chunk)
-            os.rename(temp_path, filepath)
-            print(f"Successfully downloaded {filename}")
-            return True
-
-        except (requests.RequestException, IOError) as e:
-            print(f"Attempt {attempt}/{max_attempts} failed for {filename}: {e}")
-            for path in [filepath + ".tmp", filepath]:
-                if os.path.exists(path):
-                    try:
-                        os.remove(path)
-                    except:
-                        pass
-            if attempt < max_attempts:
-                wait_time = 2 ** attempt
-                print(f"Waiting {wait_time} seconds before retry...")
-                time.sleep(wait_time)
-            else:
-                print(f"Failed to download {filename} after {max_attempts} attempts")
-                return False
-
-    return False
+    return _download_url_with_retry(url, filepath, label=filename)
 
 
 def download_indonesian_dataset(num_shards=-1):
     """ Downloads parquet shards for the Indonesian corpus from HuggingFace """
     os.makedirs(INDONESIAN_DATA_DIR, exist_ok=True)
-    print(f"Fetching Indonesian dataset listing from HuggingFace...")
-    req = urllib.request.Request(INDONESIAN_API_URL, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req) as r:
-        shard_urls = json.loads(r.read().decode())
+    print("Fetching Indonesian dataset listing from HuggingFace...")
+    headers = {"User-Agent": "Mozilla/5.0"}
+    shard_urls = None
+    for attempt in range(1, 4):
+        try:
+            resp = requests.get(INDONESIAN_API_URL, headers=headers, timeout=30)
+            resp.raise_for_status()
+            shard_urls = resp.json()
+            break
+        except (requests.RequestException, ValueError) as e:
+            print(f"Attempt {attempt}/3 failed fetching Indonesian shard listing: {e}")
+            if attempt < 3:
+                time.sleep(2 ** attempt)
+            else:
+                raise
 
     target_urls = shard_urls if num_shards == -1 else shard_urls[:num_shards]
     print(f"Downloading {len(target_urls)} Indonesian shards to {INDONESIAN_DATA_DIR}...")
+    successful = 0
     for i, url in enumerate(target_urls):
         filename = f"shard_{i:05d}.parquet"
         dest = os.path.join(INDONESIAN_DATA_DIR, filename)
         if os.path.exists(dest):
             print(f"  [{i+1}/{len(target_urls)}] Skipping {filename} (already exists)")
+            successful += 1
             continue
         print(f"  [{i+1}/{len(target_urls)}] Downloading {filename}...")
-        req_file = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req_file) as resp, open(dest + ".tmp", "wb") as f:
-            while True:
-                chunk = resp.read(1024 * 1024)
-                if not chunk:
-                    break
-                f.write(chunk)
-        os.rename(dest + ".tmp", dest)
-    print(f"[OK] Indonesian dataset downloaded successfully to {INDONESIAN_DATA_DIR}!")
+        if _download_url_with_retry(url, dest, label=filename, headers=headers):
+            successful += 1
+    print(f"Done! Indonesian shards ready: {successful}/{len(target_urls)} in {INDONESIAN_DATA_DIR}")
+    return successful == len(target_urls)
 
 
 if __name__ == "__main__":

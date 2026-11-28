@@ -156,7 +156,7 @@ TOOL_REGISTRY = {
 }
 
 def dispatch_tool_call(tool_call_json):
-    """Parse a JSON tool call and dispatch to the appropriate tool. Returns result string or None."""
+    """Parse a JSON tool call and dispatch to the appropriate tool. Returns result string or '[error] ...' string."""
     call = None
     try:
         call = json.loads(tool_call_json)

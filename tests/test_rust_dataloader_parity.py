@@ -5,6 +5,7 @@ Uses nanochat's original Python dataloader as the Golden Oracle and compares eve
 packed batch (inputs, targets) and state_dict checkpoint against the Rust backend.
 """
 
+import gc
 import os
 import sys
 import tempfile
@@ -12,17 +13,37 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+try:
+    import pytest
+except ImportError:
+    pytest = None
+
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from nanochat.dataloader import (
+    _load_rust_cdylib,
     tokenizing_distributed_data_loader_with_state_bos_bestfit,
     tokenizing_distributed_data_loader_with_state_bos_bestfit_rust,
 )
 from nanochat.tokenizer import RustBPETokenizer
 
 BENCH_SHARDS_DIR = os.path.join(ROOT_DIR, "data", "bench_shards")
+
+
+def _require_rust_bench_env(need_shards=True):
+    try:
+        _load_rust_cdylib()
+    except (FileNotFoundError, RuntimeError) as e:
+        if pytest is not None:
+            pytest.skip(str(e))
+        raise
+    if need_shards and not os.path.isdir(BENCH_SHARDS_DIR):
+        msg = f"Benchmark parquet shards not found at {BENCH_SHARDS_DIR}"
+        if pytest is not None:
+            pytest.skip(msg)
+        raise FileNotFoundError(msg)
 
 
 def report_divergence(name, batch_idx, py_x, rs_x, py_y, rs_y, py_state, rs_state):
@@ -52,6 +73,7 @@ def assert_loaders_match(name, py_loader, rs_loader, num_batches):
 
 
 def test_bit_exact_parity_gpt2():
+    _require_rust_bench_env()
     tok = RustBPETokenizer.from_pretrained("gpt2")
     kwargs = dict(
         tokenizer=tok,
@@ -70,6 +92,7 @@ def test_bit_exact_parity_gpt2():
 
 
 def test_custom_rustbpe_split_pattern_parity():
+    _require_rust_bench_env()
     pf = pq.ParquetFile(os.path.join(BENCH_SHARDS_DIR, "shard_00000.parquet"))
     docs = pf.read_row_group(0).column("text").to_pylist()[:512]
     tok = RustBPETokenizer.train_from_iterator(iter(docs), vocab_size=1024)
@@ -91,6 +114,7 @@ def test_custom_rustbpe_split_pattern_parity():
 
 
 def test_resume_state_parity():
+    _require_rust_bench_env()
     tok = RustBPETokenizer.from_pretrained("gpt2")
     common = dict(
         tokenizer=tok,
@@ -123,8 +147,9 @@ def test_resume_state_parity():
 
 
 def test_epoch_wraparound_parity():
+    _require_rust_bench_env(need_shards=False)
     tok = RustBPETokenizer.from_pretrained("gpt2")
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         # 2 tiny shards (1 train, 1 val) with 2 small row groups to force multi-epoch wrap-around
         schema = pa.schema([("text", pa.string())])
         for shard_idx in range(2):
@@ -151,10 +176,16 @@ def test_epoch_wraparound_parity():
         py_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(**kwargs, backend="python")
         rs_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(**kwargs, backend="rust")
         # 25 batches crosses multiple epochs on 80 short docs
-        assert_loaders_match("epoch_wraparound_25_batches", py_loader, rs_loader, num_batches=25)
+        try:
+            assert_loaders_match("epoch_wraparound_25_batches", py_loader, rs_loader, num_batches=25)
+        finally:
+            py_loader.close()
+            rs_loader.close()
+            gc.collect()
 
 
 def test_deterministic_shuffled_mode():
+    _require_rust_bench_env()
     tok = RustBPETokenizer.from_pretrained("gpt2")
     bos = tok.get_bos_token_id()
     vocab_size = tok.get_vocab_size()

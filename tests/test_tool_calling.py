@@ -2,7 +2,7 @@ import os
 import json
 import tempfile
 from nanochat.engine import dispatch_tool_call, TOOL_REGISTRY, RowState
-from nanochat.tokenizer import get_tokenizer
+from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
 
 
 def test_dispatch_tool_call_flat_and_nested():
@@ -54,7 +54,12 @@ def test_row_state_safeguards():
 
 
 def test_tokenizer_tool_tokens():
-    tok = get_tokenizer()
+    corpus = [
+        "Hello world tool calling test.",
+        '{"name": "python", "code": "print(1 + 1)"}',
+    ] * 4
+    vocab_size = 256 + len(SPECIAL_TOKENS) + 16
+    tok = RustBPETokenizer.train_from_iterator(iter(corpus), vocab_size)
     for token_name in ["<|tool_call|>", "<|tool_call_end|>", "<|tool_result|>", "<|tool_result_end|>"]:
         token_id = tok.encode_special(token_name)
         assert isinstance(token_id, int)
