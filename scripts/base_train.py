@@ -205,6 +205,7 @@ def disable_fp8(model):
             bias=fp8_module.bias is not None,
             device="meta",  # Use meta device to avoid unnecessary VRAM allocation
             dtype=fp8_module.weight.dtype,
+            fp32_out=(attr_name == "c_proj" and type(parent).__name__ == "MLP"),
         )
         linear.weight = fp8_module.weight  # share, don't copy
         if fp8_module.bias is not None:

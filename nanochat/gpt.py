@@ -43,18 +43,24 @@ def norm(x):
     return F.rms_norm(x, (x.size(-1),)) # note that this will run in bf16, seems ok
 
 class Linear(nn.Linear):
-    """nn.Linear that casts weights to match input dtype in forward.
-    Replaces autocast: master weights stay fp32 for optimizer precision,
-    but matmuls run in the activation dtype (typically bf16 from embeddings)."""
-    def __init__(self, in_features, out_features, bias=True, device=None, dtype=None):
+    """nn.Linear that preserves FP32 master weights while running matmuls in activation dtype."""
+    def __init__(self, in_features, out_features, bias=True, device=None, dtype=None, fp32_out=False):
         super().__init__(in_features, out_features, bias=bias, device=device)
         self.in_features = in_features
         self.out_features = out_features
+        self.fp32_out = bool(fp32_out)
         if dtype is not None:
             self.to(dtype=dtype)
 
     def forward(self, x):
-        return F.linear(x, self.weight.to(dtype=x.dtype))
+        if hasattr(F, "linear_fp32_grad"):
+            return F.linear_fp32_grad(
+                x, self.weight, self.bias, fp32_out=bool(self.fp32_out and x.dtype == fire.float16)
+            )
+        w = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
+        b = None if self.bias is None else (self.bias if self.bias.dtype == x.dtype else self.bias.to(dtype=x.dtype))
+        out = F.linear(x, w, b)
+        return out.float() if (self.fp32_out and x.dtype == fire.float16) else out
 
 
 def has_ve(layer_idx, n_layer):
@@ -139,16 +145,20 @@ class MLP(nn.Module):
     def __init__(self, config, device=None):
         super().__init__()
         self.c_fc = Linear(config.n_embd, 4 * config.n_embd, bias=False, device=device)
-        self.c_proj = Linear(4 * config.n_embd, config.n_embd, bias=False, device=device)
+        self.c_proj = Linear(4 * config.n_embd, config.n_embd, bias=False, device=device, fp32_out=True)
 
-    def forward(self, x):
+    def forward(self, x, residual=None):
         x = self.c_fc(x)
         if x.dtype == fire.float16:
-            x = (F.relu(x) * 0.5).square()
-            return self.c_proj(x).float() * 4.0
+            x = F.scaled_relu2(x) if hasattr(F, "scaled_relu2") else (F.relu(x) * 0.5).square()
+            proj = self.c_proj(x)
+            if residual is not None and hasattr(F, "mlp_residual4"):
+                return F.mlp_residual4(residual, proj)
+            out = proj.float() * 4.0
+            return residual + out if residual is not None else out
         x = F.relu(x).square()
         x = self.c_proj(x)
-        return x
+        return residual + x if residual is not None else x
 
 
 class Block(nn.Module):
@@ -157,11 +167,23 @@ class Block(nn.Module):
         self.attn = CausalSelfAttention(config, layer_idx, device=device)
         self.mlp = MLP(config, device=device)
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, skip=None):
         if COMPUTE_DTYPE == fire.float16:
-            x = x + self.attn(norm(x).to(COMPUTE_DTYPE), ve, cos_sin, window_size, kv_cache).float()
-            x = x + self.mlp(norm(x).to(COMPUTE_DTYPE)).float()
-            return x
+            if skip is not None and hasattr(F, "mix_rms_norm"):
+                x, attn_in = F.mix_rms_norm(x, skip[0], skip[1], skip[2], eps=1e-6, out_dtype=fire.float16)
+            else:
+                if skip is not None:
+                    x = skip[1] * x + skip[2] * skip[0]
+                attn_in = norm(x).to(COMPUTE_DTYPE)
+            attn_out = self.attn(attn_in, ve, cos_sin, window_size, kv_cache)
+            if hasattr(F, "residual_rms_norm"):
+                x, mlp_in = F.residual_rms_norm(x, attn_out, eps=1e-6, out_dtype=fire.float16)
+            else:
+                x = x + attn_out.float()
+                mlp_in = norm(x).to(COMPUTE_DTYPE)
+            return self.mlp(mlp_in, residual=x)
+        if skip is not None:
+            x = skip[1] * x + skip[2] * skip[0]
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
         x = x + self.mlp(norm(x))
         return x
@@ -502,7 +524,12 @@ class GPT(nn.Module):
         optimizer = MuonAdamW(param_groups)
         for group in optimizer.param_groups:
             group["initial_lr"] = group["lr"]
-        fire.optim.install_multi_adamw(optimizer)
+        gs_getter = lambda: float(getattr(getattr(optimizer, "_fire_scaler", None), "grad_scale", 1.0))
+        fire.optim.install_multi_adamw(optimizer, grad_scale_getter=gs_getter)
+        import fire.distributed as dist
+        world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else get_dist_info()[3]
+        if world_size == 1 and hasattr(fire.optim, "install_multi_muon"):
+            fire.optim.install_multi_muon(optimizer, grad_scale_getter=gs_getter)
         return optimizer
 
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
@@ -548,10 +575,15 @@ class GPT(nn.Module):
         n_layer = self.config.n_layer
         backout_layer = n_layer // 2  # cache at halfway point
         x_backout = None
+        use_fused_fp16 = COMPUTE_DTYPE == fire.float16 and hasattr(F, "mix_rms_norm")
         for i, block in enumerate(self.transformer.h):
-            x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx).to(COMPUTE_DTYPE) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
+            if use_fused_fp16:
+                skip = (x0, self.resid_lambdas[i], self.x0_lambdas[i])
+                x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, skip=skip)
+            else:
+                x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+                x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
             if i == backout_layer:
                 x_backout = x
         # Subtract mid-layer residual to remove low-level features before logit projection
@@ -563,8 +595,11 @@ class GPT(nn.Module):
         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
         logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
         logits = logits[..., :self.config.vocab_size] # slice to remove padding
-        logits = logits.float() # switch to fp32 for logit softcap and loss computation
-        logits = softcap * fire.tanh(logits / softcap) # squash the logits
+        if hasattr(F, "logit_softcap"):
+            logits = F.logit_softcap(logits, softcap)
+        else:
+            logits = logits.float() # switch to fp32 for logit softcap and loss computation
+            logits = softcap * fire.tanh(logits / softcap) # squash the logits
 
         if targets is not None:
             # training: given the targets, compute and return the loss

@@ -454,3 +454,146 @@ def test_fp16_scaled_mlp_and_fp32_residual_overflow_guard():
     )
     assert res.returncode == 0, f"FP16 subprocess failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     assert "FP16_GPT_TRAIN_AND_ENGINE_OK" in res.stdout
+
+
+def test_v020_beta2_fused_sdk_and_step_with_scaler_integration():
+    """Verify MLP fp32_out, fused FP16 GPT parity vs FP32, and single-GPU step_with_scaler overflow/exception safety."""
+    import os
+    import subprocess
+    from unittest.mock import patch
+    from nanochat.common import step_with_scaler
+
+    cfg, model = _build_tiny_gpt(seed=17)
+    for block in model.transformer.h:
+        assert block.mlp.c_proj.fp32_out is True
+        assert block.mlp.c_fc.fp32_out is False
+
+    idx, targets = _sample_tokens(cfg.vocab_size, batch_size=2, seq_len=16, seed=21)
+    ref_loss = float(model(idx, targets).item())
+    assert math.isfinite(ref_loss)
+
+    # Verify real __slots__ GradScaler deferred binding, DDP reset, and exception safety.
+    opt = model.setup_optimizer()
+    opt._fire_deferred_param_ids = {id(model.lm_head.weight)}
+    scaler = fire.amp.GradScaler(device="cpu", init_scale=128.0, growth_interval=1, enabled=True)
+    seen_bound = []
+    orig_step = opt.step
+
+    def tracking_step(*args, **kwargs):
+        seen_bound.append(getattr(opt, "_fire_scaler", None) is scaler)
+        return orig_step(*args, **kwargs)
+
+    opt.step = tracking_step
+    for _ in range(2):
+        loss_d = model(idx, targets)
+        scaler.scale(loss_d).backward()
+        step_with_scaler(scaler, opt, fire.device("cpu"), ddp_sync=False)
+        model.zero_grad(set_to_none=True)
+        assert scaler._deferred_ids == {id(model.lm_head.weight)}
+        assert getattr(opt, "_fire_scaler", None) is None
+    assert seen_bound == [True, True]
+
+    # Exception inside optimizer.step() must propagate without calling scaler.update() or leaking _fire_scaler.
+    snap_state = scaler.state_dict()
+    loss_err = model(idx, targets)
+    scaler.scale(loss_err).backward()
+
+    def failing_step(*args, **kwargs):
+        assert getattr(opt, "_fire_scaler", None) is scaler
+        raise RuntimeError("simulated optimizer OOM")
+
+    opt.step = failing_step
+    try:
+        raised = False
+        try:
+            step_with_scaler(scaler, opt, fire.device("cpu"), ddp_sync=False)
+        except RuntimeError as exc:
+            raised = "simulated optimizer OOM" in str(exc)
+        assert raised, "Expected RuntimeError to propagate from step_with_scaler"
+        assert getattr(opt, "_fire_scaler", None) is None
+        assert scaler.state_dict() == snap_state
+    finally:
+        opt.step = orig_step
+        model.zero_grad(set_to_none=True)
+
+    # Switching from deferred to a __slots__ non-deferred optimizer must clear _deferred_ids and not crash.
+    class _SlottedOpt:
+        __slots__ = ("param_groups",)
+
+        def __init__(self, params):
+            self.param_groups = [{"params": params}]
+
+        def step(self):
+            return None
+
+    slotted = _SlottedOpt([model.lm_head.weight])
+    loss_sl = model(idx, targets)
+    scaler.scale(loss_sl).backward()
+    step_with_scaler(scaler, slotted, fire.device("cpu"), ddp_sync=False)
+    assert scaler._deferred_ids == set()
+    model.zero_grad(set_to_none=True)
+
+    # Re-bind deferred IDs, then verify switching to DDP mode clears stale deferred IDs on __slots__ GradScaler.
+    loss_re = model(idx, targets)
+    scaler.scale(loss_re).backward()
+    step_with_scaler(scaler, opt, fire.device("cpu"), ddp_sync=False)
+    assert scaler._deferred_ids == {id(model.lm_head.weight)}
+    model.zero_grad(set_to_none=True)
+
+    loss_ddp = model(idx, targets)
+    scaler.scale(loss_ddp).backward()
+    with patch("nanochat.common.dist.all_reduce", side_effect=lambda *_a, **_kw: None):
+        step_with_scaler(scaler, opt, fire.device("cpu"), ddp_sync=True)
+    assert scaler._deferred_ids == set()
+    assert getattr(opt, "_fire_scaler", None) is None
+    model.zero_grad(set_to_none=True)
+
+    env = os.environ.copy()
+    env["NANOCHAT_DTYPE"] = "float16"
+    env.setdefault("FIRE_ALLOW_NO_IGPU", "1")
+    probe = (
+        "import fire\n"
+        "from nanochat.common import COMPUTE_DTYPE, step_with_scaler\n"
+        "from nanochat.gpt import GPT, GPTConfig\n"
+        "assert COMPUTE_DTYPE == fire.float16\n"
+        "fire.manual_seed(17)\n"
+        "cfg = GPTConfig(sequence_len=32, vocab_size=64, n_layer=2, n_head=2, n_kv_head=2, n_embd=32, window_pattern='SL')\n"
+        "model = GPT(cfg, device='cpu')\n"
+        "model.init_weights()\n"
+        "opt = model.setup_optimizer()\n"
+        "scaler = fire.amp.GradScaler(device='cpu', init_scale=128.0, enabled=True)\n"
+        "gen = fire.Generator().manual_seed(21)\n"
+        "idx = fire.randint(0, cfg.vocab_size, (2, 16), dtype=fire.long, generator=gen, device='cpu')\n"
+        "tgt = fire.randint(0, cfg.vocab_size, (2, 16), dtype=fire.long, generator=gen, device='cpu')\n"
+        "loss = model(idx, tgt)\n"
+        "loss_val = float(loss.item())\n"
+        f"assert abs(loss_val - {ref_loss!r}) < 5e-2, f'FP16 vs FP32 loss mismatch: {{loss_val}} vs {ref_loss!r}'\n"
+        "before_w = model.transformer.h[0].mlp.c_proj.weight.detach().clone()\n"
+        "scaler.scale(loss).backward()\n"
+        "step_with_scaler(scaler, opt, fire.device('cpu'), ddp_sync=False)\n"
+        "after_w = model.transformer.h[0].mlp.c_proj.weight.detach().clone()\n"
+        "assert float((after_w - before_w).abs().reshape(-1).max().item()) > 0.0\n"
+        "assert getattr(opt, '_fire_scaler', None) is None\n"
+        "model.zero_grad(set_to_none=True)\n"
+        "# Inject Inf overflow and verify step_with_scaler skips update and halves scale.\n"
+        "scale_before = scaler.get_scale()\n"
+        "w_snap = model.transformer.h[0].mlp.c_proj.weight.detach().clone()\n"
+        "loss2 = model(idx, tgt)\n"
+        "scaler.scale(loss2).backward()\n"
+        "with fire.no_grad():\n"
+        "    model.x0_lambdas.grad.fill_(float('inf'))\n"
+        "step_with_scaler(scaler, opt, fire.device('cpu'), ddp_sync=False)\n"
+        "assert scaler.get_scale() == scale_before * 0.5\n"
+        "assert float((model.transformer.h[0].mlp.c_proj.weight.detach() - w_snap).abs().reshape(-1).max().item()) == 0.0\n"
+        "assert getattr(opt, '_fire_scaler', None) is None\n"
+        "print('BETA2_GALACTUS_FUSED_AND_SCALER_OK')\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(REPO_ROOT),
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 0, f"Beta2 galactus probe failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "BETA2_GALACTUS_FUSED_AND_SCALER_OK" in res.stdout

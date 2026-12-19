@@ -214,12 +214,30 @@ def compute_cleanup():
 
 def step_with_scaler(scaler, optimizer, device, *, ddp_sync=None):
     """Unscale, synchronize overflow decisions across ranks, step, and keep GradScaler state aligned."""
-    scaler.unscale_(optimizer)
     use_ddp = is_ddp_initialized() if ddp_sync is None else bool(ddp_sync)
     if not use_ddp:
-        scaler.step(optimizer)
+        deferred_ids = getattr(optimizer, "_fire_deferred_param_ids", None)
+        bound_scaler = False
+        if deferred_ids and hasattr(scaler, "enable_deferred"):
+            target_ids = set(deferred_ids)
+            if getattr(scaler, "_deferred_ids", None) != target_ids:
+                scaler.enable_deferred(target_ids)
+            optimizer._fire_scaler = scaler
+            bound_scaler = True
+        elif hasattr(scaler, "enable_deferred") and getattr(scaler, "_deferred_ids", None):
+            scaler.enable_deferred(())
+        try:
+            scaler.step(optimizer)
+        finally:
+            if bound_scaler:
+                optimizer._fire_scaler = None
         scaler.update()
         return
+    if hasattr(scaler, "enable_deferred") and getattr(scaler, "_deferred_ids", None):
+        scaler.enable_deferred(())
+    if getattr(optimizer, "_fire_scaler", None) is not None:
+        optimizer._fire_scaler = None
+    scaler.unscale_(optimizer)
     local_inf = any(
         p.grad is not None and not bool(fire.isfinite(p.grad).all().item())
         for g in optimizer.param_groups for p in g["params"]
