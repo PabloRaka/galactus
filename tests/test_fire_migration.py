@@ -377,3 +377,80 @@ def test_eval_bpb_core_and_engine_kvcache():
     greedy_a, _ = engine.generate_batch(prompt, num_samples=2, max_tokens=3, temperature=0.0, seed=1)
     greedy_b, _ = engine.generate_batch(prompt, num_samples=2, max_tokens=3, temperature=0.0, seed=99)
     assert greedy_a[0] == greedy_a[1] == greedy_b[0] == greedy_b[1]
+
+
+def test_fp16_scaled_mlp_and_fp32_residual_overflow_guard():
+    """Verify FP16 MLP scaled ReLU^2 avoids >65504 overflow and FP16 GPT train+infer works."""
+    import os
+    import subprocess
+    from nanochat.gpt import MLP
+
+    cfg = _tiny_gpt_config()
+    mlp = MLP(cfg, device="cpu")
+    with fire.no_grad():
+        mlp.c_fc.weight.fill_(1.0)
+        mlp.c_proj.weight.fill_(0.01)
+
+    # Input scaled so c_fc(x) == 320.0 > sqrt(65504): naive fp16 relu(h)^2 overflows to inf,
+    # while scaled (relu(h)*0.5)^2 = 25600 and c_proj(x) = 32768 stays finite, and .float()*4 = 131072 > 65504 stays finite.
+    x_large = fire.full((2, 4, cfg.n_embd), 10.0, dtype=fire.float16)
+    h_large = mlp.c_fc(x_large)
+    assert not bool(fire.isfinite(fire.nn.functional.relu(h_large).square()).all().item())
+    y_large = mlp(x_large)
+    assert y_large.dtype == fire.float32
+    assert bool(fire.isfinite(y_large).all().item())
+
+    # Normal magnitudes must match fp32 reference within fp16 tolerance.
+    gen = fire.Generator().manual_seed(123)
+    with fire.no_grad():
+        mlp.c_fc.weight.copy_(fire.randn(mlp.c_fc.weight.shape, generator=gen) * 0.1)
+        mlp.c_proj.weight.copy_(fire.randn(mlp.c_proj.weight.shape, generator=gen) * 0.1)
+    x_norm = fire.randn((2, 4, cfg.n_embd), generator=gen, dtype=fire.float32) * 0.5
+    ref = mlp(x_norm)
+    got = mlp(x_norm.to(fire.float16))
+    assert got.dtype == fire.float32
+    fire.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)
+
+    # Subprocess with NANOCHAT_DTYPE=float16 verifies full GPT train + GradScaler + KV-cache Engine.
+    env = os.environ.copy()
+    env["NANOCHAT_DTYPE"] = "float16"
+    env.setdefault("FIRE_ALLOW_NO_IGPU", "1")
+    probe = (
+        "import fire\n"
+        "from nanochat.common import COMPUTE_DTYPE\n"
+        "from nanochat.gpt import GPT, GPTConfig\n"
+        "from nanochat.engine import Engine\n"
+        "from tests.test_fire_migration import _MinimalTokenizer\n"
+        "assert COMPUTE_DTYPE == fire.float16\n"
+        "fire.manual_seed(7)\n"
+        "cfg = GPTConfig(sequence_len=32, vocab_size=64, n_layer=2, n_head=2, n_kv_head=2, n_embd=32, window_pattern='SL')\n"
+        "model = GPT(cfg, device='cpu')\n"
+        "model.init_weights()\n"
+        "opt = model.setup_optimizer()\n"
+        "scaler = fire.amp.GradScaler(device='cpu', init_scale=128.0, enabled=True)\n"
+        "gen = fire.Generator().manual_seed(9)\n"
+        "idx = fire.randint(0, 58, (2, 16), dtype=fire.long, generator=gen)\n"
+        "tgt = fire.randint(0, 58, (2, 16), dtype=fire.long, generator=gen)\n"
+        "loss = model(idx, tgt)\n"
+        "assert bool(fire.isfinite(loss).all().item())\n"
+        "scaler.scale(loss).backward()\n"
+        "scaler.unscale_(opt)\n"
+        "assert scaler.step(opt) is True\n"
+        "scaler.update()\n"
+        "model.zero_grad(set_to_none=True)\n"
+        "model.eval()\n"
+        "tok = _MinimalTokenizer()\n"
+        "eng = Engine(model, tok)\n"
+        "seqs, _ = eng.generate_batch([tok.get_bos_token_id(), 1, 2, 3], num_samples=2, max_tokens=4, temperature=0.0)\n"
+        "assert len(seqs) == 2 and all(len(s) == 8 for s in seqs)\n"
+        "print('FP16_GPT_TRAIN_AND_ENGINE_OK')\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(REPO_ROOT),
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 0, f"FP16 subprocess failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "FP16_GPT_TRAIN_AND_ENGINE_OK" in res.stdout

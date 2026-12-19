@@ -143,6 +143,9 @@ class MLP(nn.Module):
 
     def forward(self, x):
         x = self.c_fc(x)
+        if x.dtype == fire.float16:
+            x = (F.relu(x) * 0.5).square()
+            return self.c_proj(x).float() * 4.0
         x = F.relu(x).square()
         x = self.c_proj(x)
         return x
@@ -155,6 +158,10 @@ class Block(nn.Module):
         self.mlp = MLP(config, device=device)
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
+        if COMPUTE_DTYPE == fire.float16:
+            x = x + self.attn(norm(x).to(COMPUTE_DTYPE), ve, cos_sin, window_size, kv_cache).float()
+            x = x + self.mlp(norm(x).to(COMPUTE_DTYPE)).float()
+            return x
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
         x = x + self.mlp(norm(x))
         return x
@@ -533,6 +540,9 @@ class GPT(nn.Module):
                 gate = self.smear_lambda.to(x.dtype) * fire.sigmoid(self.smear_gate(x[:, :, :24]))
                 x = x + gate * x_pre_smear
 
+        if COMPUTE_DTYPE == fire.float16:
+            x = x.float()
+
         # Forward the trunk of the Transformer
         x0 = x  # save initial normalized embedding for x0 residual
         n_layer = self.config.n_layer
@@ -540,14 +550,14 @@ class GPT(nn.Module):
         x_backout = None
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
+            ve = self.value_embeds[str(i)](idx).to(COMPUTE_DTYPE) if str(i) in self.value_embeds else None
             x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
             if i == backout_layer:
                 x_backout = x
         # Subtract mid-layer residual to remove low-level features before logit projection
         if x_backout is not None:
             x = x - self.backout_lambda.to(x.dtype) * x_backout
-        x = norm(x)
+        x = norm(x).to(COMPUTE_DTYPE)
 
         # Forward the lm_head (compute logits)
         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
