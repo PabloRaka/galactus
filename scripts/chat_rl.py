@@ -13,27 +13,25 @@ simpler and more similar to just REINFORCE:
 python -m scripts.chat_rl
 
 8 GPUs:
-torchrun --standalone --nproc_per_node=8 -m scripts.chat_rl -- --run=default
+fire-cli run --standalone --nproc-per-node=8 -- python -m scripts.chat_rl --run=default
 """
 
 import argparse
 import os
 import itertools
-import wandb
-import torch
-import torch.distributed as dist
+import fire
+import fire.distributed as dist
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, DummyWandb, autodetect_device_type
 from nanochat.checkpoint_manager import save_checkpoint, load_model
 from nanochat.engine import Engine
 from tasks.gsm8k import GSM8K
 
-# -----------------------------------------------------------------------------
 # CLI arguments
 parser = argparse.ArgumentParser(description="Reinforcement learning on GSM8K")
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
-parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+parser.add_argument("--device-type", type=str, default="", help="cuda|igpu|cpu|mps (empty = autodetect)")
 # Model loading
 parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
@@ -68,7 +66,11 @@ master_process = ddp_rank == 0 # this process will do logging, checkpointing etc
 
 # wandb logging init
 use_dummy_wandb = args.run == "dummy" or not master_process
-wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-rl", name=args.run, config=user_config)
+if use_dummy_wandb:
+    wandb_run = DummyWandb()
+else:
+    import wandb
+    wandb_run = wandb.init(project="nanochat-rl", name=args.run, config=user_config)
 
 # Init model and tokenizer
 model, tokenizer, meta = load_model("sft", device, phase="eval", model_tag=args.model_tag, step=args.model_step)
@@ -82,66 +84,65 @@ val_task = GSM8K(subset="main", split="test")
 num_steps = (len(train_task) // args.examples_per_step) * args.num_epochs
 print0(f"Calculated number of steps: {num_steps}")
 
-@torch.no_grad()
 def get_batch():
     assistant_end = tokenizer.encode_special("<|assistant_end|>") # ok to use this token, it's only for padding and isn't used in the loss.
     rank_indices = range(ddp_rank, len(train_task), ddp_world_size) # each rank is responsible for different examples in the training data
     for example_idx in itertools.cycle(rank_indices):
+        with fire.no_grad():
+            # First get the full conversation of both user and assistant messages
+            conversation = train_task[example_idx]
 
-        # First get the full conversation of both user and assistant messages
-        conversation = train_task[example_idx]
+            # Tokenize the conversation, deleting the last Assistant message and priming the Assistant for a completion instead
+            # (i.e. keep the <|assistant_start|>, but delete everything after it)
+            tokens = tokenizer.render_for_completion(conversation)
+            prefix_length = len(tokens)
 
-        # Tokenize the conversation, deleting the last Assistant message and priming the Assistant for a completion instead
-        # (i.e. keep the <|assistant_start|>, but delete everything after it)
-        tokens = tokenizer.render_for_completion(conversation)
-        prefix_length = len(tokens)
+            # Generate num_samples samples using batched generation, use loop to avoid OOMs
+            model.eval() # ensure the model is in eval mode
+            generated_token_sequences = []
+            masks = []
+            num_sampling_steps = args.num_samples // args.device_batch_size # go sequentially to prevent OOMs
+            for sampling_step in range(num_sampling_steps):
+                seed = hash((step, example_idx, sampling_step)) & 0x7FFFFFFF # positive half of int32
+                generated_token_sequences_batch, masks_batch = engine.generate_batch(
+                    tokens,
+                    num_samples=args.device_batch_size,
+                    max_tokens=args.max_new_tokens,
+                    temperature=args.temperature,
+                    top_k=args.top_k,
+                    seed=seed, # must make sure to change the seed for each sampling step
+                )
+                generated_token_sequences.extend(generated_token_sequences_batch)
+                masks.extend(masks_batch)
 
-        # Generate num_samples samples using batched generation, use loop to avoid OOMs
-        model.eval() # ensure the model is in eval mode
-        generated_token_sequences = []
-        masks = []
-        num_sampling_steps = args.num_samples // args.device_batch_size # go sequentially to prevent OOMs
-        for sampling_step in range(num_sampling_steps):
-            seed = hash((step, example_idx, sampling_step)) & 0x7FFFFFFF # positive half of int32
-            generated_token_sequences_batch, masks_batch = engine.generate_batch(
-                tokens,
-                num_samples=args.device_batch_size,
-                max_tokens=args.max_new_tokens,
-                temperature=args.temperature,
-                top_k=args.top_k,
-                seed=seed, # must make sure to change the seed for each sampling step
-            )
-            generated_token_sequences.extend(generated_token_sequences_batch)
-            masks.extend(masks_batch)
+            # Calculate the rewards for each sample
+            rewards = []
+            for sample_tokens in generated_token_sequences:
+                # Get just the generated tokens (after the prompt)
+                generated_tokens = sample_tokens[prefix_length:]
+                # Decode the generated response
+                generated_text = tokenizer.decode(generated_tokens)
+                # Calculate the reward
+                reward = train_task.reward(conversation, generated_text)
+                rewards.append(reward)
 
-        # Calculate the rewards for each sample
-        rewards = []
-        for sample_tokens in generated_token_sequences:
-            # Get just the generated tokens (after the prompt)
-            generated_tokens = sample_tokens[prefix_length:]
-            # Decode the generated response
-            generated_text = tokenizer.decode(generated_tokens)
-            # Calculate the reward
-            reward = train_task.reward(conversation, generated_text)
-            rewards.append(reward)
-
-        # Pad the sequences so that their lengths (in time) match
-        max_length = max(len(seq) for seq in generated_token_sequences)
-        padded_generated_token_sequences = [seq + [assistant_end] * (max_length - len(seq)) for seq in generated_token_sequences]
-        padded_masks = [mask + [0] * (max_length - len(mask)) for mask in masks]
-        # Stack up the sequences and masks into PyTorch tensors
-        ids = torch.tensor(padded_generated_token_sequences, dtype=torch.long, device=device)
-        mask_ids = torch.tensor(padded_masks, dtype=torch.long, device=device)
-        # Generate autoregressive inputs and targets to the Transformer
-        inputs = ids[:, :-1]
-        targets = ids[:, 1:].clone() # clone to avoid in-place modification:
-        targets[mask_ids[:, 1:] == 0] = -1 # <-- inplace modification right here. -1 is the ignore index
-        # NOTE also that the Engine returns mask=0 for BOTH the prompt tokens AND the tool use tokens.
-        # So we will (correctly) end up not training on the prompt tokens, or the tool use forced tokens.
-        rewards = torch.tensor(rewards, dtype=torch.float, device=device)
-        # Calculate the advantages by simply subtracting the mean (instead of z-score (x-mu)/sigma)
-        mu = rewards.mean()
-        advantages = rewards - mu
+            # Pad the sequences so that their lengths (in time) match
+            max_length = max(len(seq) for seq in generated_token_sequences)
+            padded_generated_token_sequences = [seq + [assistant_end] * (max_length - len(seq)) for seq in generated_token_sequences]
+            padded_masks = [mask + [0] * (max_length - len(mask)) for mask in masks]
+            # Stack up the sequences and masks into Fire tensors
+            ids = fire.tensor(padded_generated_token_sequences, dtype=fire.long, device=device)
+            mask_ids = fire.tensor(padded_masks, dtype=fire.long, device=device)
+            # Generate autoregressive inputs and targets to the Transformer
+            inputs = ids[:, :-1]
+            targets = ids[:, 1:].clone() # clone to avoid in-place modification
+            targets[mask_ids[:, 1:] == 0] = -1 # inplace modification; -1 is the ignore index
+            # NOTE also that the Engine returns mask=0 for BOTH the prompt tokens AND the tool use tokens.
+            # So we will (correctly) end up not training on the prompt tokens, or the tool use forced tokens.
+            rewards = fire.tensor(rewards, dtype=fire.float, device=device)
+            # Calculate the advantages by simply subtracting the mean (instead of z-score (x-mu)/sigma)
+            mu = rewards.mean()
+            advantages = rewards - mu
         # yield inputs/targets as (B, T) of ids and rewards as (B,) of floats
         yield generated_token_sequences, inputs, targets, rewards, advantages
 
@@ -224,12 +225,12 @@ for step in range(num_steps):
     # Evaluate the model once in a while and log to wandb
     if step % args.eval_every == 0:
         model.eval()
-        passk = torch.zeros(args.device_batch_size, device=device) # pass@k for k=1..device_batch_size
+        passk = fire.zeros(args.device_batch_size, device=device) # pass@k for k=1..device_batch_size
         records_iter = run_gsm8k_eval(val_task, tokenizer, engine, num_samples=args.device_batch_size, max_examples=args.eval_examples, temperature=1.0)
         records = list(records_iter) # collect all records
         for k in range(1, args.device_batch_size + 1):
             passk[k - 1] = sum(any(o["is_correct"] for o in r["outcomes"][:k]) for r in records)
-        num_records = torch.tensor(len(records), dtype=torch.long, device=device)
+        num_records = fire.tensor(len(records), dtype=fire.long, device=device)
         if ddp:
             dist.all_reduce(num_records, op=dist.ReduceOp.SUM)
             dist.all_reduce(passk, op=dist.ReduceOp.SUM)
@@ -265,7 +266,7 @@ for step in range(num_steps):
             # Calculate the PG objective. Note that ignore_index=-1 ensures that invalid tokens have loss 0.
             pg_obj = (logp * advantages.unsqueeze(-1)).sum()
             # normalize by the number of valid tokens, number of passes, and examples_per_rank
-            num_valid = (targets >= 0).sum().clamp(min=1)
+            num_valid = (targets >= 0).sum().float().clamp_min(1.0)
             pg_obj = pg_obj / (num_valid * num_passes * examples_per_rank)
             # Note, there is no need to add PPO ratio+clip because we are on policy
             # Finally, formulate the loss that we want to minimize (instead of objective we wish to maximize)
@@ -280,8 +281,8 @@ for step in range(num_steps):
     mean_reward = sum(rewards_list) / len(rewards_list)
     mean_sequence_length = sum(sequence_lengths) / len(sequence_lengths)
     if ddp: # aggregate across ranks
-        mean_reward_tensor = torch.tensor(mean_reward, dtype=torch.float, device=device)
-        mean_sequence_length_tensor = torch.tensor(mean_sequence_length, dtype=torch.float, device=device)
+        mean_reward_tensor = fire.tensor(mean_reward, dtype=fire.float, device=device)
+        mean_sequence_length_tensor = fire.tensor(mean_sequence_length, dtype=fire.float, device=device)
         dist.all_reduce(mean_reward_tensor, op=dist.ReduceOp.AVG)
         dist.all_reduce(mean_sequence_length_tensor, op=dist.ReduceOp.AVG)
         mean_reward = mean_reward_tensor.item()

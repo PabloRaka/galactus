@@ -1,8 +1,8 @@
 """
-Unified Flash Attention interface with automatic FA3/SDPA switching.
+Unified Flash Attention interface backed by Fire SDPA.
 
-Exports `flash_attn` module that matches the FA3 API exactly, but falls back
-to PyTorch SDPA on incompatible CUDA GPUs, MPS, and CPU.
+Exports `flash_attn` module that matches the FA3 API exactly, routing through
+Fire's native scaled_dot_product_attention on CUDA, iGPU, MPS, and CPU.
 
 Usage (drop-in replacement for FA3):
     from nanochat.flash_attention import flash_attn
@@ -13,37 +13,13 @@ Usage (drop-in replacement for FA3):
     # Inference (with KV cache)
     y = flash_attn.flash_attn_with_kvcache(q, k_cache, v_cache, k=k, v=v, ...)
 """
-import torch
-import torch.nn.functional as F
+import fire
+import fire.nn.functional as F
 
 
-# =============================================================================
-# Detection: Try to load FA3 on CUDA GPUs
-# =============================================================================
 def _load_flash_attention_3():
-    """Try to load Flash Attention 3."""
-    if not torch.cuda.is_available():
-        return None
-    try:
-        major, _ = torch.cuda.get_device_capability()
-        # FA3 kernels are currently compiled for Hopper (sm90), Ada (sm89) and Ampere (sm80/sm86)
-        # Blackwell (sm100) needs SDPA fallback until FA3 is recompiled or FA4 is released
-        import os
-        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-        from kernels import get_kernel, has_kernel
-        # The varunneal kernel obtains better results for H100/Hopper
-        if major == 9:
-            hf_kernel = "varunneal/flash-attention-3"
-            return get_kernel(hf_kernel).flash_attn_interface
-        else:
-            hf_kernel = "kernels-community/flash-attn3"
-            if has_kernel(hf_kernel):
-                return get_kernel(hf_kernel).flash_attn_interface
-            else:
-                return None
-
-    except Exception:
-        return None
+    """FA3 PyTorch C++ extension is not used under Fire; use native SDPA."""
+    return None
 
 
 _fa3 = _load_flash_attention_3()
@@ -61,9 +37,8 @@ def _resolve_use_fa3():
     if _override_impl == 'sdpa':
         return False
     if HAS_FA3:
-        # FA3 Hopper kernels only support bf16 and fp8; fp16/fp32 must use SDPA fallback
         from nanochat.common import COMPUTE_DTYPE
-        if COMPUTE_DTYPE == torch.bfloat16:
+        if COMPUTE_DTYPE == fire.bfloat16:
             return True
         return False
     return False
@@ -71,9 +46,6 @@ def _resolve_use_fa3():
 USE_FA3 = _resolve_use_fa3()
 
 
-# =============================================================================
-# SDPA helpers
-# =============================================================================
 def _sdpa_attention(q, k, v, window_size, enable_gqa):
     """
     SDPA attention with sliding window support.
@@ -99,8 +71,8 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
     # Need explicit mask for sliding window/chunk inference
     device = q.device
     # For chunk inference (Tq != Tk), is_causal is not aligned to cache position => build an explicit bool mask
-    row_idx = (Tk - Tq) + torch.arange(Tq, device=device).unsqueeze(1)
-    col_idx = torch.arange(Tk, device=device).unsqueeze(0)
+    row_idx = (Tk - Tq) + fire.arange(Tq, device=device).unsqueeze(1)
+    col_idx = fire.arange(Tk, device=device).unsqueeze(0)
     mask = col_idx <= row_idx
 
     # sliding window (left)
@@ -109,9 +81,7 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
 
     return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa)
 
-# =============================================================================
-# Public API: Same interface as FA3
-# =============================================================================
+
 def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
     """
     Flash Attention for training (no KV cache).
@@ -185,9 +155,7 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     return y_sdpa.transpose(1, 2)  # back to (B, T, H, D)
 
 
-# =============================================================================
-# Export: flash_attn module interface (drop-in replacement for FA3)
-# =============================================================================
+# Export flash_attn namespace matching the FA3 module interface
 from types import SimpleNamespace
 flash_attn = SimpleNamespace(
     flash_attn_func=flash_attn_func,

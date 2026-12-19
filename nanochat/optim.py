@@ -9,18 +9,16 @@ Adapted from: https://github.com/KellerJordan/modded-nanogpt
 Further contributions from @karpathy and @chrisjmccormick.
 """
 
-import torch
-import torch.distributed as dist
-from torch import Tensor
+import fire
+import fire.distributed as dist
+from fire import Tensor
 from nanochat.common import COMPUTE_DTYPE
 
-# -----------------------------------------------------------------------------
 """
 Good old AdamW optimizer, fused kernel.
 https://arxiv.org/abs/1711.05101
 """
 
-@torch.compile(dynamic=False, fullgraph=True)
 def adamw_step_fused(
     p: Tensor,              # (32768, 768) - parameter tensor
     grad: Tensor,           # (32768, 768) - gradient, same shape as p
@@ -62,7 +60,6 @@ def adamw_step_fused(
     exp_avg.copy_(exp_avg32)
     exp_avg_sq.copy_(exp_avg_sq32)
 
-# -----------------------------------------------------------------------------
 """
 Muon optimizer adapted and simplified from modded-nanogpt.
 https://github.com/KellerJordan/modded-nanogpt
@@ -108,7 +105,6 @@ polar_express_coeffs = [
 ]
 
 
-@torch.compile(dynamic=False, fullgraph=True)
 def muon_step_fused(
     stacked_grads: Tensor,          # (12, 768, 3072) - stacked gradients
     stacked_params: Tensor,         # (12, 768, 3072) - stacked parameters
@@ -133,7 +129,7 @@ def muon_step_fused(
     g = stacked_grads.lerp_(momentum_buffer, momentum)
 
     # Cast to bf16 for speed when available; skip cast otherwise (fp16 is unstable here due to limited exponent range)
-    X = g.bfloat16() if COMPUTE_DTYPE == torch.bfloat16 else g
+    X = g.bfloat16() if COMPUTE_DTYPE == fire.bfloat16 else g
 
     # MuonEq row equilibration: rescale each row to the mean row norm so the spectrum entering orthogonalization is better conditioned
     target = X.float().norm(dim=(-2, -1), keepdim=True) / (X.size(-2) ** 0.5)
@@ -179,9 +175,7 @@ def muon_step_fused(
     mask = (g * stacked_params) >= 0
     stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
 
-# -----------------------------------------------------------------------------
-
-class MuonAdamW(torch.optim.Optimizer):
+class MuonAdamW(fire.optim.Optimizer):
     """
     Combined optimizer: Muon for 2D matrix params, AdamW for others.
 
@@ -259,17 +253,17 @@ class MuonAdamW(torch.optim.Optimizer):
     """
     def __init__(self, param_groups: list[dict]):
         super().__init__(param_groups, defaults={})
-        # 0-D CPU tensors to avoid torch.compile recompilation when values change
-        self._adamw_step_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_beta1_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_eps_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_momentum_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        # 0-D CPU tensors for scalar hyperparameters
+        self._adamw_step_t = fire.tensor(0.0, dtype=fire.float32, device="cpu")
+        self._adamw_lr_t = fire.tensor(0.0, dtype=fire.float32, device="cpu")
+        self._adamw_beta1_t = fire.tensor(0.0, dtype=fire.float32, device="cpu")
+        self._adamw_beta2_t = fire.tensor(0.0, dtype=fire.float32, device="cpu")
+        self._adamw_eps_t = fire.tensor(0.0, dtype=fire.float32, device="cpu")
+        self._adamw_wd_t = fire.tensor(0.0, dtype=fire.float32, device="cpu")
+        self._muon_momentum_t = fire.tensor(0.0, dtype=fire.float32, device="cpu")
+        self._muon_lr_t = fire.tensor(0.0, dtype=fire.float32, device="cpu")
+        self._muon_wd_t = fire.tensor(0.0, dtype=fire.float32, device="cpu")
+        self._muon_beta2_t = fire.tensor(0.0, dtype=fire.float32, device="cpu")
 
     def _reduce_adamw(self, group: dict, world_size: int) -> dict:
         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
@@ -287,7 +281,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 # Large params: reduce_scatter
                 assert grad.shape[0] % world_size == 0, f"AdamW reduce_scatter requires shape[0] ({grad.shape[0]}) divisible by world_size ({world_size})"
                 rank_size = grad.shape[0] // world_size
-                grad_slice = torch.empty_like(grad[:rank_size])
+                grad_slice = fire.empty_like(grad[:rank_size])
                 future = dist.reduce_scatter_tensor(grad_slice, grad, op=dist.ReduceOp.AVG, async_op=True).get_future()
                 param_infos[p] = dict(future=future, grad_slice=grad_slice, is_small=False)
         return dict(param_infos=param_infos)
@@ -297,7 +291,7 @@ class MuonAdamW(torch.optim.Optimizer):
         params = group['params']
         if world_size == 1:
             # Single rank: this rank owns all params, the stacked grads are the "chunk"
-            grad_chunk = torch.stack([p.grad for p in params])
+            grad_chunk = fire.stack([p.grad for p in params])
             return dict(future=None, grad_chunk=grad_chunk, stacked_grads=None, chunk_size=len(params))
         chunk_size = (len(params) + world_size - 1) // world_size
         padded_num_params = chunk_size * world_size
@@ -305,14 +299,14 @@ class MuonAdamW(torch.optim.Optimizer):
         shape, device, dtype = p.shape, p.device, p.dtype
 
         # Stack grads and zero-pad to padded_num_params
-        grad_stack = torch.stack([p.grad for p in params])
-        stacked_grads = torch.empty(padded_num_params, *shape, dtype=dtype, device=device)
+        grad_stack = fire.stack([p.grad for p in params])
+        stacked_grads = fire.empty(padded_num_params, *shape, dtype=dtype, device=device)
         stacked_grads[:len(params)].copy_(grad_stack)
         if len(params) < padded_num_params:
             stacked_grads[len(params):].zero_()
 
         # Reduce_scatter to get this rank's chunk
-        grad_chunk = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
+        grad_chunk = fire.empty(chunk_size, *shape, dtype=dtype, device=device)
         future = dist.reduce_scatter_tensor(grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True).get_future()
 
         return dict(future=future, grad_chunk=grad_chunk, stacked_grads=stacked_grads, chunk_size=chunk_size)
@@ -337,8 +331,8 @@ class MuonAdamW(torch.optim.Optimizer):
             # State init
             if not state:
                 state['step'] = 0
-                state['exp_avg'] = torch.zeros_like(p_slice)
-                state['exp_avg_sq'] = torch.zeros_like(p_slice)
+                state['exp_avg'] = fire.zeros_like(p_slice)
+                state['exp_avg_sq'] = fire.zeros_like(p_slice)
             state['step'] += 1
 
             # Fill 0-D tensors and run fused kernel
@@ -376,16 +370,16 @@ class MuonAdamW(torch.optim.Optimizer):
         # Get or create group-level state
         state = self.state[p]
         if "momentum_buffer" not in state:
-            state["momentum_buffer"] = torch.zeros(chunk_size, *shape, dtype=dtype, device=device)
+            state["momentum_buffer"] = fire.zeros(chunk_size, *shape, dtype=dtype, device=device)
         if "second_momentum_buffer" not in state:
             state_shape = (chunk_size, shape[-2], 1) if shape[-2] >= shape[-1] else (chunk_size, 1, shape[-1])
-            state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
+            state["second_momentum_buffer"] = fire.zeros(state_shape, dtype=dtype, device=device)
         red_dim = -1 if shape[-2] >= shape[-1] else -2
 
         stacked_owned = None
         if num_owned > 0:
             owned_params = [params[start_idx + i] for i in range(num_owned)]
-            stacked_owned = torch.stack(owned_params)
+            stacked_owned = fire.stack(owned_params)
 
             # Fill 0-D tensors and run fused kernel
             self._muon_momentum_t.fill_(group["momentum"])
@@ -405,7 +399,7 @@ class MuonAdamW(torch.optim.Optimizer):
             return
 
         # Build the input buffer for all_gather
-        updated_params = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
+        updated_params = fire.empty(chunk_size, *shape, dtype=dtype, device=device)
         if num_owned > 0:
             updated_params[:num_owned].copy_(stacked_owned)
         if num_owned < chunk_size:
@@ -423,9 +417,9 @@ class MuonAdamW(torch.optim.Optimizer):
                 info["future"].wait()
             if info["params"] is not None:
                 # Muon: copy from stacked buffer back to individual params
-                torch._foreach_copy_(info["params"], list(info["stacked_params"][:len(info["params"])].unbind(0)))
+                fire._foreach_copy_(info["params"], list(info["stacked_params"][:len(info["params"])].unbind(0)))
 
-    @torch.no_grad()
+    @fire.no_grad()
     def step(self):
         # On a single rank (no multi-rank process group), all communication is skipped
         if dist.is_available() and dist.is_initialized():

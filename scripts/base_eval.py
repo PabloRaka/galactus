@@ -11,7 +11,7 @@ Default is all three: --eval core,bpb,sample
 Examples:
 
     # Evaluate a nanochat model (e.g. d24) using 8 GPUs
-    torchrun --nproc_per_node=8 -m scripts.base_eval --model-tag d24 --device-batch-size=16
+    fire-cli run --standalone --nproc-per-node=8 -- python -m scripts.base_eval --model-tag d24 --device-batch-size=16
 
     # Quick/approximate evaluation using a single GPU
     python -m scripts.base_eval --model-tag d24 --device-batch-size=16 --max-per-task=100 --split-tokens=524288
@@ -26,7 +26,7 @@ import random
 import zipfile
 import tempfile
 import argparse
-import torch
+import fire
 
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
 from nanochat.tokenizer import get_token_bytes
@@ -133,7 +133,7 @@ def main():
     parser.add_argument('--max-per-task', type=int, default=-1, help='Max examples per CORE task (-1 = all)')
     parser.add_argument('--device-batch-size', type=int, default=32, help='Per-device batch size for BPB evaluation')
     parser.add_argument('--split-tokens', type=int, default=40*524288, help='Number of tokens to evaluate per split for BPB')
-    parser.add_argument('--device-type', type=str, default='', help='cuda|cpu|mps (empty = autodetect)')
+    parser.add_argument('--device-type', type=str, default='', help='cuda|igpu|cpu|mps (empty = autodetect)')
     args = parser.parse_args()
 
     # Parse evaluation modes

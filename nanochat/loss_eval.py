@@ -2,10 +2,10 @@
 A number of functions that help with evaluating a base model.
 """
 import math
-import torch
-import torch.distributed as dist
+import fire
+import fire.distributed as dist
 
-@torch.no_grad()
+@fire.no_grad()
 def evaluate_bpb(model, batches, steps, token_bytes):
     """
     Instead of the naive 'mean loss', this function returns the bits per byte (bpb),
@@ -25,8 +25,8 @@ def evaluate_bpb(model, batches, steps, token_bytes):
     each token id, or 0 if the token is to not be counted (e.g. special tokens).
     """
     # record the losses
-    total_nats = torch.tensor(0.0, dtype=torch.float32, device=model.get_device())
-    total_bytes = torch.tensor(0, dtype=torch.int64, device=model.get_device())
+    total_nats = fire.tensor(0.0, dtype=fire.float32, device=model.get_device())
+    total_bytes = fire.tensor(0, dtype=fire.int64, device=model.get_device())
     batch_iter = iter(batches)
     for _ in range(steps):
         x, y = next(batch_iter)
@@ -37,12 +37,12 @@ def evaluate_bpb(model, batches, steps, token_bytes):
             # slightly more complex code path if some target tokens are ignore_index (e.g. -1)
             # any target token < 0 is to be ignored: do NOT index token_bytes with negatives
             valid = y >= 0
-            y_safe = torch.where(valid, y, torch.zeros_like(y))
+            y_safe = fire.where(valid, y, fire.zeros_like(y))
             # map valid targets to their byte length; ignored targets contribute 0 bytes
-            num_bytes2d = torch.where(
+            num_bytes2d = fire.where(
                 valid,
                 token_bytes[y_safe],
-                torch.zeros_like(y, dtype=token_bytes.dtype)
+                fire.zeros_like(y, dtype=token_bytes.dtype)
             )
             total_nats += (loss2d * (num_bytes2d > 0)).sum()
             total_bytes += num_bytes2d.sum()

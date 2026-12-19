@@ -16,6 +16,7 @@ EVAL_TOKENS=$((100 * 524288))  # ~100M tokens for final eval (default is ~10M)
 
 export OMP_NUM_THREADS=1
 export NANOCHAT_BASE_DIR="${NANOCHAT_BASE_DIR:-$HOME/.cache/nanochat}"
+# Expects .venv synced with fire-ml (from local ../fire or GitHub Release v0.2.0-beta.1 wheel)
 source .venv/bin/activate
 
 RESULTS_DIR="$NANOCHAT_BASE_DIR/scaling_laws_results_${LABEL}"
@@ -75,7 +76,7 @@ for flops in "${FLOPS_BUDGETS[@]}"; do
         # Train the model with fixed flops budget
         # The script will auto-calculate num_iterations to hit target_flops
         # CORE eval happens once at the end (999999 ensures only final step)
-        torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_train -- \
+        ${FIRE_RUN:-fire-cli run} --standalone --nproc-per-node=$NPROC_PER_NODE -- python -m scripts.base_train \
             --depth=$d \
             --target-flops=$flops \
             --target-param-data-ratio=-1 \

@@ -4,24 +4,22 @@ Run as:
 
 python -m scripts.chat_sft
 
-Or torchrun for training:
+Or distributed for training:
 
-torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- --device-batch-size=16
+fire-cli run --standalone --nproc-per-node=8 -- python -m scripts.chat_sft --device-batch-size=16
 """
 
 import gc
 import argparse
 import os
-os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import time
-import wandb
-import torch
-from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
+import fire
+from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, step_with_scaler
 from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_model, load_optimizer_state
 from nanochat.loss_eval import evaluate_bpb
-import torch.distributed as dist
-from nanochat.flash_attention import HAS_FA3
+import fire.distributed as dist
+from nanochat.flash_attention import HAS_FA3, USE_FA3
 from nanochat.engine import Engine
 from scripts.chat_eval import run_chat_eval
 
@@ -30,13 +28,12 @@ from tasks.gsm8k import GSM8K
 from tasks.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
 
-# -----------------------------------------------------------------------------
 # CLI arguments
 parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model")
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
-parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+parser.add_argument("--device-type", type=str, default="", help="cuda|igpu|cpu|mps (empty = autodetect)")
 # Model loading
 parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
@@ -66,29 +63,33 @@ parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs
 parser.add_argument("--gsm8k-epochs", type=int, default=4, help="number of epochs of GSM8K in training mixture (teaches Math and Tool Use)")
 args = parser.parse_args()
 user_config = vars(args).copy()
-# -----------------------------------------------------------------------------
-
 # Compute init
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0
 print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
-synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
-get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
+synchronize = fire.cuda.synchronize if device_type == "cuda" else lambda: None
+get_max_memory = fire.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
 if device_type == "cuda":
-    gpu_device_name = torch.cuda.get_device_name(0)
+    gpu_device_name = fire.cuda.get_device_name(0)
     gpu_peak_flops = get_peak_flops(gpu_device_name)
     print0(f"GPU: {gpu_device_name} | Peak FLOPS (BF16): {gpu_peak_flops:.2e}")
 else:
-    gpu_peak_flops = float('inf')  # MFU not meaningful for CPU/MPS
+    gpu_peak_flops = float('inf')  # MFU not meaningful for CPU/iGPU/MPS
 
 # wandb logging init
 use_dummy_wandb = args.run == "dummy" or not master_process
-wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-sft", name=args.run, config=user_config)
+if use_dummy_wandb:
+    wandb_run = DummyWandb()
+else:
+    import wandb
+    wandb_run = wandb.init(project="nanochat-sft", name=args.run, config=user_config)
 
-# Flash Attention status
-if not HAS_FA3:
-    print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback. Training will be less efficient.")
+# Attention backend status
+if USE_FA3:
+    print0("Using Flash Attention 3.")
+else:
+    print0(f"Using Fire native SDPA / flex_attention (HAS_FA3={HAS_FA3}).")
 
 # Load the model and tokenizer
 model, tokenizer, meta = load_model("base", device, phase="train", model_tag=args.model_tag, step=args.model_step)
@@ -115,7 +116,6 @@ for name, fallback, source in [
         print0(f"Using {name}={arg_val}")
 
 orig_model = model
-model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops()
 tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
@@ -149,7 +149,7 @@ if args.load_optimizer:
         print0("WARNING: optimizer checkpoint not found, starting with fresh optimizer (slightly worse)")
 
 # GradScaler for fp16 training (bf16/fp32 don't need it)
-scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
+scaler = fire.amp.GradScaler(device=device_type) if COMPUTE_DTYPE == fire.float16 else None
 if scaler is not None:
     print0("GradScaler enabled for fp16 training")
 
@@ -278,14 +278,16 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
 
         # Build tensors
         use_cuda = device_type == "cuda"
-        batch_tensor = torch.tensor(rows, dtype=torch.long, pin_memory=use_cuda)
-        inputs = batch_tensor[:, :-1].to(device=device, dtype=torch.int32, non_blocking=use_cuda).contiguous()
-        targets = batch_tensor[:, 1:].to(device=device, dtype=torch.int64, non_blocking=use_cuda).contiguous()
+        batch_tensor = fire.tensor(rows, dtype=fire.long)
+        if use_cuda:
+            batch_tensor = batch_tensor.pin_memory()
+        inputs = batch_tensor[:, :-1].to(device=device, dtype=fire.int32, non_blocking=use_cuda).contiguous()
+        targets = batch_tensor[:, 1:].to(device=device, dtype=fire.int64, non_blocking=use_cuda).contiguous()
 
         # Apply the loss mask from render_conversation (mask=1 for assistant completions,
         # mask=0 for user prompts, BOS, special tokens, tool outputs). mask[1:] aligns
         # with targets (shifted by 1). Unmasked positions get -1 (ignore_index).
-        mask_tensor = torch.tensor(mask_rows, dtype=torch.int8)
+        mask_tensor = fire.tensor(mask_rows, dtype=fire.int8)
         mask_targets = mask_tensor[:, 1:].to(device=device)
         targets[mask_targets == 0] = -1
 
@@ -332,7 +334,7 @@ while True:
 
     # Synchronize last_step across all ranks to avoid hangs in the distributed setting
     if ddp:
-        last_step_tensor = torch.tensor(last_step, dtype=torch.int32, device=device)
+        last_step_tensor = fire.tensor(last_step, dtype=fire.int32, device=device)
         dist.all_reduce(last_step_tensor, op=dist.ReduceOp.MAX)
         last_step = bool(last_step_tensor.item())
 
@@ -440,12 +442,7 @@ while True:
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
     if scaler is not None:
-        scaler.unscale_(optimizer)
-        if is_ddp_initialized():
-            for v in scaler._found_inf_per_device(optimizer).values():
-                dist.all_reduce(v, op=dist.ReduceOp.MAX)
-        scaler.step(optimizer)
-        scaler.update()
+        step_with_scaler(scaler, optimizer, device)
     else:
         optimizer.step()
     model.zero_grad(set_to_none=True)

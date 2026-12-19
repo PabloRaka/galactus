@@ -14,7 +14,8 @@ if [ -z "$SKIP_SETUP" ]; then
     # uv
     command -v uv &> /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
     [ -d ".venv" ] || uv venv
-    uv sync --extra gpu
+    # Install dependencies including fire-ml (from local ../fire or GitHub Release v0.2.0-beta.1 wheel)
+    uv sync
     source .venv/bin/activate
 
     # Tokenizer, download 1000 shards for pretraining
@@ -66,7 +67,7 @@ for d in "${DEPTHS[@]}"; do
         DEVICE_BATCH_SIZE_ARG="--device-batch-size=32"
     fi
 
-    torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_train -- \
+    ${FIRE_RUN:-fire-cli run} --standalone --nproc-per-node=$NPROC_PER_NODE -- python -m scripts.base_train \
         --depth=$d \
         --run="${WANDB_RUN}_d${d}" \
         --model-tag="${TAG}" \

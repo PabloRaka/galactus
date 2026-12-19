@@ -5,13 +5,13 @@ code lives in nanochat directory and is imported from here.
 
 Example runs:
 python -m scripts.chat_eval -i sft -a ARC-Easy
-torchrun --nproc_per_node=8 -m scripts.chat_eval -- -i sft -a ARC-Easy
+fire-cli run --standalone --nproc-per-node=8 -- python -m scripts.chat_eval -i sft -a ARC-Easy
 """
 
 import argparse
 from functools import partial
-import torch
-import torch.distributed as dist
+import fire
+import fire.distributed as dist
 
 from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type
 from nanochat.checkpoint_manager import load_model
@@ -66,8 +66,8 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
 
     # Aggregate results across all ranks
     if ddp:
-        num_passed_tensor = torch.tensor([num_passed], dtype=torch.long, device=device)
-        total_tensor = torch.tensor([total], dtype=torch.long, device=device)
+        num_passed_tensor = fire.tensor([num_passed], dtype=fire.long, device=device)
+        total_tensor = fire.tensor([total], dtype=fire.long, device=device)
         dist.all_reduce(num_passed_tensor, op=dist.ReduceOp.SUM)
         dist.all_reduce(total_tensor, op=dist.ReduceOp.SUM)
         num_passed = num_passed_tensor.item()
@@ -107,10 +107,10 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
         max_length = max(len(ids) for ids in prompt_ids)
         answer_time_positions = [len(ids) - 1 for ids in prompt_ids] # where the last token is (and the predicted answer)
         padded_prompt_ids = [ids + [bos] * (max_length - len(ids)) for ids in prompt_ids]
-        prompt_ids = torch.tensor(padded_prompt_ids, dtype=torch.long, device=device)
+        prompt_ids = fire.tensor(padded_prompt_ids, dtype=fire.long, device=device)
 
         # Get the logits for the whole batch of conversations in parallel (efficiency win here)
-        with torch.no_grad():
+        with fire.no_grad():
             logits = model(prompt_ids) # (B, T, V)
 
         # Focus on the available answer on just the letters corresponding to choices
@@ -140,8 +140,8 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
 
     # Aggregate results across all ranks
     if ddp:
-        num_passed_tensor = torch.tensor([num_passed], dtype=torch.long, device=device)
-        total_tensor = torch.tensor([total], dtype=torch.long, device=device)
+        num_passed_tensor = fire.tensor([num_passed], dtype=fire.long, device=device)
+        total_tensor = fire.tensor([total], dtype=fire.long, device=device)
         dist.all_reduce(num_passed_tensor, op=dist.ReduceOp.SUM)
         dist.all_reduce(total_tensor, op=dist.ReduceOp.SUM)
         num_passed = num_passed_tensor.item()
@@ -189,7 +189,7 @@ if __name__ == "__main__":
     parser.add_argument('-g', '--model-tag', type=str, default=None, help='Model tag to load')
     parser.add_argument('-s', '--step', type=int, default=None, help='Step to load')
     parser.add_argument('-x', '--max-problems', type=int, default=None, help='Max problems to evaluate')
-    parser.add_argument('--device-type', type=str, default='', choices=['cuda', 'cpu', 'mps'], help='Device type for evaluation: cuda|cpu|mps. empty => autodetect')
+    parser.add_argument('--device-type', type=str, default='', choices=['cuda', 'igpu', 'cpu', 'mps'], help='Device type for evaluation: cuda|igpu|cpu|mps. empty => autodetect')
     args = parser.parse_args()
 
     device_type = autodetect_device_type() if args.device_type == "" else args.device_type

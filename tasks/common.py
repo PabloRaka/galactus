@@ -47,7 +47,7 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     Minimal stand-in for HuggingFace datasets.load_dataset(repo_id, subset, split=split).
     Every dataset on the hub has an auto-generated parquet export. We list the parquet
     shards via the hub API, download them (once) into the local cache directory, and
-    read them with pyarrow. Under torchrun, only one rank downloads, the others wait.
+    read them with pyarrow. Under fire-cli run, only one rank downloads, the others wait.
     """
     base_dir = get_base_dir()
     slug = repo_id.replace("/", "--")

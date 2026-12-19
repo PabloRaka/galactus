@@ -1,5 +1,8 @@
 # nanochat
 
+> [!NOTE]
+> **Fire (`fire-ml >= 0.2.0`) Edition:** This branch runs NanoChat natively on **Fire (`fire-ml >= 0.2.0`)** instead of PyTorch (`torch` is not required). It supports NVIDIA CUDA 12/13 (`sm_75+`), OpenCL 3.0 iGPU (`--device-type igpu`), and CPU with automatic CUDA 12/13 shared-library discovery (zero manual `LD_LIBRARY_PATH` required). See [FEATURE-MAP.md](FEATURE-MAP.md) for all CLI entry points and runtime verification commands.
+
 ![nanochat logo](dev/nanochat.png)
 ![scaling laws](dev/scaling_laws_jan26.png)
 
@@ -29,19 +32,39 @@ See [dev/LEADERBOARD.md](dev/LEADERBOARD.md) for more docs on how to interpret a
 
 ### Setup
 
-nanochat uses [uv](https://docs.astral.sh/uv/) for dependency management. To install:
+This branch runs on **Fire (`fire-ml >= 0.2.0`)** and uses [uv](https://docs.astral.sh/uv/) for dependency management. Fire automatically discovers CUDA 12/13 libraries from system toolkits or pip-installed NVIDIA runtime packages (`nvidia-cuda-nvrtc-cu12`, `nvidia-cublas-cu12`) with **zero manual `LD_LIBRARY_PATH` configuration**.
+
+**Option 1 — Local sibling checkout (`../fire`):**
 
 ```bash
-uv sync --extra gpu    # Use for CUDA (A100/H100/etc.)
-uv sync --extra cpu    # (or) Use for CPU-only / MPS
+uv sync
 source .venv/bin/activate
 ```
 
-For development (adds pytest, matplotlib, ipykernel, transformers, etc.):
+**Option 2 — Standalone install with prebuilt `v0.2.0-beta.1` GitHub Pre-Release wheels (no sibling `../fire` checkout required, Ubuntu 22.04+ x64 / Windows x64, Python >= 3.10):**
 
 ```bash
-uv sync --extra gpu --group dev
+# Ubuntu 22.04+ x64 (glibc >= 2.35)
+uv venv && source .venv/bin/activate
+uv pip install https://github.com/Mesosfer-AI/fire/releases/download/v0.2.0-beta.1/fire_ml-0.2.0-py3-none-linux_x86_64.whl
+uv pip install filelock jinja2 numpy psutil pyarrow pyyaml rustbpe tiktoken
 ```
+
+```powershell
+# Windows 10/11 x64 (PowerShell)
+uv venv
+.venv\Scripts\Activate.ps1
+uv pip install https://github.com/Mesosfer-AI/fire/releases/download/v0.2.0-beta.1/fire_ml-0.2.0-py3-none-win_amd64.whl
+uv pip install filelock jinja2 numpy psutil pyarrow pyyaml rustbpe tiktoken
+```
+
+For development (adds `pytest`, `matplotlib`, `ipykernel`, etc.):
+
+```bash
+uv sync --group dev
+```
+
+For distributed multi-GPU runs, the run scripts invoke `${FIRE_RUN:-fire-cli run} --standalone --nproc-per-node=<N> -- python -m ...` instead of `torchrun`. See [FEATURE-MAP.md](FEATURE-MAP.md) for the complete CLI reference and verification matrix.
 
 ### Reproduce and talk to GPT-2
 
@@ -79,22 +102,22 @@ Get it to write stories or poems. Ask it to tell you who you are to see a halluc
 A few more notes:
 
 - The code will run just fine on the Ampere 8XA100 GPU node as well, but a bit slower.
-- All code will run just fine on even a single GPU by omitting `torchrun`, and will produce ~identical results (code will automatically switch to gradient accumulation), but you'll have to wait 8 times longer.
+- All code will run just fine on even a single GPU by omitting `fire-cli run`, and will produce ~identical results (code will automatically switch to gradient accumulation), but you'll have to wait 8 times longer.
 - If your GPU(s) have less than 80GB, you'll have to tune some of the hyperparameters or you will OOM / run out of VRAM. Look for `--device-batch-size` in the scripts and reduce it until things fit. E.g. from 32 (default) to 16, 8, 4, 2, or even 1. Less than that you'll have to know a bit more what you're doing and get more creative.
-- Most of the code is fairly vanilla PyTorch so it should run on anything that supports that - xpu, mps, or etc, but I haven't personally exercised all of these code paths so there might be sharp edges.
+- The codebase runs natively on Fire's `cuda`, `igpu` (OpenCL 3.0), and `cpu` backends with automatic CUDA 12/13 shared-library discovery.
 
 ## Research
 
 If you are a researcher and wish to help improve nanochat, two scripts of interest are [runs/scaling_laws.sh](runs/scaling_laws.sh) and [runs/miniseries.sh](runs/miniseries.sh). See [Jan 7 miniseries v1](https://github.com/karpathy/nanochat/discussions/420) for related documentation. For quick experimentation (~5 min pretraining runs) my favorite scale is to train a 12-layer model (GPT-1 sized), e.g. like this:
 
 ```
-OMP_NUM_THREADS=1 torchrun --standalone --nproc_per_node=8 -m scripts.base_train -- \
+OMP_NUM_THREADS=1 fire-cli run --standalone --nproc-per-node=8 -- python -m scripts.base_train \
     --depth=12 \
     --run="d12" \
     --model-tag="d12" \
     --core-metric-every=999999 \
     --sample-every=-1 \
-    --save-every=-1 \
+    --save-every=-1
 ```
 
 This uses wandb (run name "d12"), only runs the CORE metric on last step, and it doesn't sample and save intermediate checkpoints. I like to change something in the code, re-run a d12 (or a d16 etc) and see if it helped, in an iteration loop. To see if a run helps, I like to monitor the wandb plots for:
@@ -113,19 +136,19 @@ The script [runs/runcpu.sh](runs/runcpu.sh) shows a very simple example of runni
 
 ## Precision / dtype
 
-nanochat does not use `torch.amp.autocast`. Instead, precision is managed explicitly through a single global `COMPUTE_DTYPE` (defined in `nanochat/common.py`). By default this is auto-detected based on your hardware:
+nanochat does not use `fire.amp.autocast`. Instead, precision is managed explicitly through a single global `COMPUTE_DTYPE` (defined in `nanochat/common.py`). By default this is auto-detected based on your hardware:
 
 | Hardware | Default dtype | Why |
 |----------|--------------|-----|
 | CUDA SM 80+ (A100, H100, ...) | `bfloat16` | Native bf16 tensor cores |
 | CUDA SM < 80 (V100, T4, ...) | `float32` | No bf16; fp16 available via `NANOCHAT_DTYPE=float16` (uses GradScaler) |
-| CPU / MPS | `float32` | Safe default. On recent macOS, MPS also runs `NANOCHAT_DTYPE=bfloat16` fine (~25% less memory, similar speed) |
+| CPU / iGPU | `float32` | Safe default across CPU and OpenCL 3.0 iGPU |
 
 You can override the default with the `NANOCHAT_DTYPE` environment variable:
 
 ```bash
 NANOCHAT_DTYPE=float32 python -m scripts.chat_cli -p "hello"   # force fp32
-NANOCHAT_DTYPE=bfloat16 torchrun --nproc_per_node=8 -m scripts.base_train  # force bf16
+NANOCHAT_DTYPE=bfloat16 fire-cli run --standalone --nproc-per-node=8 -- python -m scripts.base_train  # force bf16
 ```
 
 How it works: model weights are stored in fp32 (for optimizer precision), but our custom `Linear` layer casts them to `COMPUTE_DTYPE` during the forward pass. Embeddings are stored directly in `COMPUTE_DTYPE` to save memory. This gives us the same mixed-precision benefit as autocast but with full explicit control over what runs in which precision.

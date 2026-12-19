@@ -13,7 +13,7 @@ Note on test structure:
     2. TestSDPAOnly: Tests that only exercise the SDPA fallback path. These can run
        on any device (CUDA, CPU, MPS) with the appropriate dtype for that device.
 """
-import torch
+import fire
 import pytest
 import nanochat.flash_attention as fa_module
 from nanochat.flash_attention import flash_attn, HAS_FA3
@@ -38,29 +38,26 @@ def run_both_impls(fn):
 
 def assert_close(t1, t2, name, atol=1e-2, rtol=1e-2):
     """Assert two tensors are close, with helpful error message."""
-    max_diff = (t1 - t2).abs().max().item()
+    max_diff = (t1 - t2).abs().amax().item()
     mean_diff = (t1 - t2).abs().mean().item()
-    assert torch.allclose(t1, t2, atol=atol, rtol=rtol), \
+    assert fire.allclose(t1, t2, atol=atol, rtol=rtol), \
         f"{name}: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}"
     return max_diff, mean_diff
 
 
-# =============================================================================
-# FA3 vs SDPA comparison tests
-# =============================================================================
 @pytest.mark.skipif(not HAS_FA3, reason="FA3 required to compare implementations")
 class TestFA3VsSDPA:
     """Compare FA3 and SDPA produce identical results."""
 
     DEVICE = "cuda"
-    DTYPE = torch.bfloat16
+    DTYPE = fire.bfloat16
 
     def test_basic_causal(self):
         """Basic causal attention."""
         B, T, H, D = 2, 64, 4, 32
-        q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        q = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         def run():
             return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0))
@@ -72,9 +69,9 @@ class TestFA3VsSDPA:
     def test_full_context(self):
         """Full context (window_size=-1)."""
         B, T, H, D = 2, 128, 4, 32
-        q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        q = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         def run():
             return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(-1, -1))
@@ -87,9 +84,9 @@ class TestFA3VsSDPA:
         """Sliding window attention."""
         B, T, H, D = 2, 128, 4, 32
         window = 32
-        q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        q = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         def run():
             return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(window, 0))
@@ -104,9 +101,9 @@ class TestFA3VsSDPA:
         n_heads = 8
         n_kv_heads = 2
 
-        q = torch.randn(B, T, n_heads, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T, n_kv_heads, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T, n_kv_heads, D, device=self.DEVICE, dtype=self.DTYPE)
+        q = fire.randn(B, T, n_heads, D, device=self.DEVICE, dtype=self.DTYPE)
+        k = fire.randn(B, T, n_kv_heads, D, device=self.DEVICE, dtype=self.DTYPE)
+        v = fire.randn(B, T, n_kv_heads, D, device=self.DEVICE, dtype=self.DTYPE)
 
         def run():
             return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0))
@@ -118,9 +115,9 @@ class TestFA3VsSDPA:
     def test_larger_model(self):
         """Larger dimensions closer to real model."""
         B, T, H, D = 4, 256, 12, 64
-        q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        q = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         def run():
             return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(-1, -1))
@@ -134,14 +131,14 @@ class TestFA3VsSDPA:
         B, T_max, H, D = 2, 64, 4, 32
         T_prefill = 16
 
-        q = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        q = fire.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k = fire.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v = fire.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         def run():
-            k_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
-            v_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
-            cache_seqlens = torch.zeros(B, dtype=torch.int32, device=self.DEVICE)
+            k_cache = fire.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
+            v_cache = fire.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
+            cache_seqlens = fire.zeros(B, dtype=fire.int32, device=self.DEVICE)
             return flash_attn.flash_attn_with_kvcache(
                 q, k_cache, v_cache, k=k, v=v,
                 cache_seqlens=cache_seqlens,
@@ -157,18 +154,18 @@ class TestFA3VsSDPA:
         B, T_max, H, D = 2, 64, 4, 32
         T_prefill = 16
 
-        k_init = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v_init = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        q_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k_init = fire.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v_init = fire.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        q_single = fire.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k_single = fire.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v_single = fire.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         def run():
-            k_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
-            v_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
+            k_cache = fire.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
+            v_cache = fire.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
             k_cache[:, :T_prefill, :, :] = k_init
             v_cache[:, :T_prefill, :, :] = v_init
-            cache_seqlens = torch.full((B,), T_prefill, dtype=torch.int32, device=self.DEVICE)
+            cache_seqlens = fire.full((B,), T_prefill, dtype=fire.int32, device=self.DEVICE)
             return flash_attn.flash_attn_with_kvcache(
                 q_single, k_cache, v_cache, k=k_single, v=v_single,
                 cache_seqlens=cache_seqlens,
@@ -190,18 +187,18 @@ class TestFA3VsSDPA:
         T_prefill = 32  # Enough tokens to exceed window
         window = 8      # Window SMALLER than cache size
 
-        k_init = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v_init = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        q_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k_init = fire.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v_init = fire.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        q_single = fire.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k_single = fire.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v_single = fire.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         def run():
-            k_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
-            v_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
+            k_cache = fire.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
+            v_cache = fire.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
             k_cache[:, :T_prefill, :, :] = k_init
             v_cache[:, :T_prefill, :, :] = v_init
-            cache_seqlens = torch.full((B,), T_prefill, dtype=torch.int32, device=self.DEVICE)
+            cache_seqlens = fire.full((B,), T_prefill, dtype=fire.int32, device=self.DEVICE)
             return flash_attn.flash_attn_with_kvcache(
                 q_single, k_cache, v_cache, k=k_single, v=v_single,
                 cache_seqlens=cache_seqlens,
@@ -216,9 +213,9 @@ class TestFA3VsSDPA:
         """Verify gradients are similar between FA3 and SDPA."""
         B, T, H, D = 2, 32, 4, 16
 
-        q_data = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k_data = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v_data = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        q_data = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k_data = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v_data = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         def run():
             q = q_data.clone().requires_grad_(True)
@@ -248,36 +245,33 @@ class TestFA3VsSDPA:
         print(f"v_grad: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
 
-# =============================================================================
-# SDPA-only tests (run on any device)
-# =============================================================================
 class TestSDPAOnly:
     """Test SDPA fallback works correctly. Runs on any device."""
 
-    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-    DTYPE = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+    DEVICE = "cuda" if fire.cuda.is_available() else "cpu"
+    DTYPE = fire.bfloat16 if fire.cuda.is_available() else fire.float32
 
     def test_basic_forward(self):
         """Test SDPA forward pass produces valid output."""
         set_impl('sdpa')
         B, T, H, D = 2, 64, 4, 32
-        q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        q = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0))
 
         assert y.shape == (B, T, H, D)
-        assert not torch.isnan(y).any(), "Output contains NaN"
+        assert not fire.isnan(y).any(), "Output contains NaN"
         set_impl(None)
 
     def test_backward(self):
         """Test gradients flow through SDPA."""
         set_impl('sdpa')
         B, T, H, D = 2, 32, 4, 16
-        q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE, requires_grad=True)
-        k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE, requires_grad=True)
-        v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE, requires_grad=True)
+        q = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE, requires_grad=True)
+        k = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE, requires_grad=True)
+        v = fire.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE, requires_grad=True)
 
         y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0))
         loss = y.sum()
@@ -286,7 +280,7 @@ class TestSDPAOnly:
         assert q.grad is not None, "No gradient for q"
         assert k.grad is not None, "No gradient for k"
         assert v.grad is not None, "No gradient for v"
-        assert not torch.isnan(q.grad).any(), "NaN in q gradient"
+        assert not fire.isnan(q.grad).any(), "NaN in q gradient"
         set_impl(None)
 
     def test_kvcache(self):
@@ -303,9 +297,9 @@ class TestSDPAOnly:
 
         # Prefill
         T_prefill = 16
-        q = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        q = fire.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k = fire.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v = fire.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         y = flash_attn.flash_attn_with_kvcache(
             q, k_cache, v_cache, k=k, v=v,
@@ -318,9 +312,9 @@ class TestSDPAOnly:
         assert cache.get_pos() == T_prefill
 
         # Generate single token
-        q_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        k_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
-        v_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        q_single = fire.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        k_single = fire.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
+        v_single = fire.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         y_single = flash_attn.flash_attn_with_kvcache(
             q_single, k_cache, v_cache, k=k_single, v=v_single,
@@ -334,9 +328,6 @@ class TestSDPAOnly:
         set_impl(None)
 
 
-# =============================================================================
-# Override mechanism tests
-# =============================================================================
 class TestOverrideMechanism:
     """Test that the override mechanism works correctly."""
 
@@ -360,11 +351,11 @@ class TestOverrideMechanism:
 
 
 if __name__ == "__main__":
-    print(f"PyTorch version: {torch.__version__}")
-    print(f"CUDA available: {torch.cuda.is_available()}")
-    if torch.cuda.is_available():
-        print(f"CUDA device: {torch.cuda.get_device_name()}")
-        major, minor = torch.cuda.get_device_capability()
+    print(f"Fire version: {fire.__version__}")
+    print(f"CUDA available: {fire.cuda.is_available()}")
+    if fire.cuda.is_available():
+        print(f"CUDA device: {fire.cuda.get_device_name()}")
+        major, minor = fire.cuda.get_device_capability()
         print(f"Compute capability: {major}.{minor}")
     print(f"HAS_FA3: {HAS_FA3}")
     print()

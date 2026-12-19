@@ -8,10 +8,9 @@ TODOs:
 import random
 
 from jinja2 import Template
-import torch
-import torch.distributed as dist
+import fire
+import fire.distributed as dist
 
-# -----------------------------------------------------------------------------
 # Prompt rendering utilities
 
 def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
@@ -104,9 +103,9 @@ def find_common_length(token_sequences, direction='left'):
 def stack_sequences(tokens, pad_token_id):
     """Stack up a list of token sequences, pad to longest on the right"""
     bsz, seq_len = len(tokens), max(len(x) for x in tokens)
-    input_ids = torch.full((bsz, seq_len), pad_token_id, dtype=torch.long)
+    input_ids = fire.full((bsz, seq_len), pad_token_id, dtype=fire.long)
     for i, x in enumerate(tokens):
-        input_ids[i, :len(x)] = torch.tensor(x, dtype=torch.long)
+        input_ids[i, :len(x)] = fire.tensor(x, dtype=fire.long)
     return input_ids
 
 
@@ -141,7 +140,7 @@ def batch_sequences_lm(tokenizer, prompts):
     return [tokens_with], [start_idx], [end_idx]
 
 
-@torch.no_grad()
+@fire.no_grad()
 def forward_model(model, input_ids):
     """
     Take BxT tensor of token ids, return BxT tensor of losses and argmax predictions.
@@ -150,9 +149,9 @@ def forward_model(model, input_ids):
     batch_size, seq_len = input_ids.size()
     outputs = model(input_ids)
     # Roll the tensor to the left by one position to get the (autoregressive) target ids
-    target_ids = torch.roll(input_ids, shifts=-1, dims=1)
+    target_ids = fire.roll(input_ids, shifts=-1, dims=1)
     # Calculate cross entropy at all positions
-    losses = torch.nn.functional.cross_entropy(
+    losses = fire.nn.functional.cross_entropy(
         outputs.view(batch_size * seq_len, -1),
         target_ids.view(batch_size * seq_len),
         reduction='none'
@@ -164,7 +163,7 @@ def forward_model(model, input_ids):
     return losses, predictions
 
 
-@torch.no_grad()
+@fire.no_grad()
 def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     """Evaluate a single example, return True if correct, False otherwise"""
     item = data[idx]
@@ -228,7 +227,7 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
         # predictions[i] predict input_ids[i+1] autoregressively
         predicted_tokens = predictions[0, si-1:ei-1]
         actual_tokens = input_ids[0, si:ei]
-        is_correct = torch.all(predicted_tokens == actual_tokens).item()
+        is_correct = fire.all(predicted_tokens == actual_tokens).item()
     elif task_type in ['multiple_choice', 'schema']:
         # For MC/schema: find the option with lowest average loss
         mean_losses = [losses[i, si-1:ei-1].mean().item()
@@ -244,11 +243,11 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
 def evaluate_task(model, tokenizer, data, device, task_meta):
     """
     This function is responsible for evaluating one task across many examples.
-    It also handles dispatch to all processes if the script is run with torchrun.
+    It also handles dispatch to all processes if the script is run with fire-cli run.
     """
     rank = dist.get_rank() if dist.is_initialized() else 0
     world_size = dist.get_world_size() if dist.is_initialized() else 1
-    correct = torch.zeros(len(data), dtype=torch.float32, device=device)
+    correct = fire.zeros(len(data), dtype=fire.float32, device=device)
     # stride the examples to each rank
     for idx in range(rank, len(data), world_size):
         is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta)

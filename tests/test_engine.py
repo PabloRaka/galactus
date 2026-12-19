@@ -4,12 +4,11 @@ Test Engine class. Example run:
 python -m pytest tests/test_engine.py -v
 """
 
-import torch
+import fire
 from nanochat.engine import KVCache, Engine
 from dataclasses import dataclass
 
 
-# -----------------------------------------------------------------------------
 # Mock classes for testing Engine without loading a real model
 
 @dataclass
@@ -31,7 +30,7 @@ class MockModel:
     def __init__(self, vocab_size=262):  # 256 bytes + 6 special tokens
         self.vocab_size = vocab_size
         self.config = MockConfig()
-        self._device = torch.device("cpu")
+        self._device = fire.device("cpu")
 
     def get_device(self):
         return self._device
@@ -43,7 +42,7 @@ class MockModel:
         if kv_cache is not None:
             kv_cache.advance(T)
         # Uniform logits -> equal probability for all tokens
-        logits = torch.zeros(B, T, self.vocab_size)
+        logits = fire.zeros(B, T, self.vocab_size)
         return logits
 
 
@@ -96,7 +95,7 @@ def test_kv_cache_basic():
         head_dim=head_dim,
         num_layers=num_layers,
         device="cpu",
-        dtype=torch.float32,
+        dtype=fire.float32,
     )
 
     # Check initial state
@@ -131,7 +130,7 @@ def test_kv_cache_prefill():
     # Create source cache and advance it
     src_cache = KVCache(
         batch_size=batch_size, num_heads=num_heads, seq_len=32,
-        head_dim=head_dim, num_layers=num_layers, device="cpu", dtype=torch.float32,
+        head_dim=head_dim, num_layers=num_layers, device="cpu", dtype=fire.float32,
     )
     # Write some data to source cache
     src_cache.k_cache[0, 0, :16, :, :] = 1.0
@@ -141,7 +140,7 @@ def test_kv_cache_prefill():
     # Create destination cache with larger seq_len
     dst_cache = KVCache(
         batch_size=batch_size, num_heads=num_heads, seq_len=64,
-        head_dim=head_dim, num_layers=num_layers, device="cpu", dtype=torch.float32,
+        head_dim=head_dim, num_layers=num_layers, device="cpu", dtype=fire.float32,
     )
 
     # Prefill
