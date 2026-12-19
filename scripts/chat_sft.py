@@ -48,6 +48,7 @@ parser.add_argument("--total-batch-size", type=int, default=None, help="total ba
 parser.add_argument("--embedding-lr", type=float, default=None, help="learning rate for embedding parameters (Adam) (default: inherit from pretrain)")
 parser.add_argument("--unembedding-lr", type=float, default=None, help="learning rate for unembedding parameters (Adam) (default: inherit from pretrain)")
 parser.add_argument("--matrix-lr", type=float, default=None, help="learning rate for matrix parameters (Muon) (default: inherit from pretrain)")
+parser.add_argument("--scalar-lr", type=float, default=None, help="learning rate for scalars (resid_lambdas, x0_lambdas) (default: inherit from pretrain)")
 parser.add_argument("--init-lr-frac", type=float, default=0.8, help="initial LR as fraction of base LR")
 parser.add_argument("--warmup-ratio", type=float, default=0.0, help="ratio of iterations for LR warmup")
 parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="ratio of iterations for LR warmdown")
@@ -103,6 +104,7 @@ for name, fallback, source in [
     ("embedding_lr",      0.3,   pretrain_user_config),
     ("unembedding_lr",    0.004, pretrain_user_config),
     ("matrix_lr",         0.02,  pretrain_user_config),
+    ("scalar_lr",         0.5,   pretrain_user_config),
 ]:
     arg_val = getattr(args, name)
     pretrain_val = source.get(name)
@@ -129,7 +131,18 @@ token_bytes = get_token_bytes(device=device)
 
 # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
 # Note that pretraining ramps weight_decay to zero by end of pretraining, so SFT continues with zero
-optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_lr=args.embedding_lr, matrix_lr=args.matrix_lr, weight_decay=0.0)
+B_REF = 2**19
+batch_lr_scale = 1.0
+if args.total_batch_size != B_REF:
+    batch_lr_scale = (args.total_batch_size / B_REF) ** 0.5
+    print0(f"Scaling LRs by {batch_lr_scale:.4f} for batch size {args.total_batch_size:,} (reference: {B_REF:,})")
+optimizer = model.setup_optimizer(
+    unembedding_lr=args.unembedding_lr * batch_lr_scale,
+    embedding_lr=args.embedding_lr * batch_lr_scale,
+    matrix_lr=args.matrix_lr * batch_lr_scale,
+    scalar_lr=args.scalar_lr * batch_lr_scale,
+    weight_decay=0.0,
+)
 
 # Optionally warm-start optimizer from pretrained checkpoint (momentum buffers etc.)
 # Note: load_state_dict overwrites param_group metadata (LRs, betas, etc.) with the
@@ -202,16 +215,26 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
     it = 0  # iteration counter
 
     def refill_buffer():
-        nonlocal cursor, epoch
+        nonlocal cursor, epoch, consumed
+        skipped_in_a_row = 0
         while len(conv_buffer) < buffer_size:
             conversation = dataset[cursor]
-            ids, mask = tokenizer.render_conversation(conversation)
-            conv_buffer.append((ids, mask))
+            ids, mask = tokenizer.render_conversation(conversation, max_tokens=row_capacity)
             cursor += ddp_world_size
             if cursor >= dataset_size:
                 cursor = cursor % dataset_size
                 epoch += 1
                 # Note: last_step is now triggered based on consumption, not fetching
+            if len(ids) < 2 or sum(mask[1:]) == 0:
+                consumed += ddp_world_size
+                skipped_in_a_row += 1
+                if skipped_in_a_row >= dataset_size:
+                    raise RuntimeError(
+                        f"No conversation in {split} dataset has supervised assistant tokens within max_seq_len={args.max_seq_len}"
+                    )
+                continue
+            skipped_in_a_row = 0
+            conv_buffer.append((ids, mask))
 
     while True:
         rows = []

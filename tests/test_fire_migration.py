@@ -597,3 +597,136 @@ def test_v020_beta2_fused_sdk_and_step_with_scaler_integration():
     )
     assert res.returncode == 0, f"Beta2 galactus probe failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     assert "BETA2_GALACTUS_FUSED_AND_SCALER_OK" in res.stdout
+
+
+def test_chat_sft_short_seq_len_buffer_no_deadlock_and_batch_lr_scale(tmp_path):
+    """Regression guard: chat_sft must truncate to row_capacity, skip unsupervised truncated rows, and scale LRs by sqrt(B/B_REF)."""
+    import os
+    import re
+    import subprocess
+
+    # 1. Verify GPT.setup_optimizer scales smear_params proportionally with scalar_lr (preserving 0.2 at scalar_lr=0.5).
+    _, model_default = _build_tiny_gpt(seed=31)
+    opt_default = model_default.setup_optimizer(scalar_lr=0.5)
+    smear_lr_default = next(g["lr"] for g in opt_default.param_groups if len(g["params"]) == 3)
+    assert math.isclose(smear_lr_default, 0.2, rel_tol=1e-9)
+
+    opt_scaled = model_default.setup_optimizer(scalar_lr=0.05)
+    smear_lr_scaled = next(g["lr"] for g in opt_scaled.param_groups if len(g["params"]) == 3)
+    assert math.isclose(smear_lr_scaled, 0.02, rel_tol=1e-9)
+
+    # 2. End-to-end scripts.chat_sft run with max_seq_len=32, total_batch_size=64, and mostly >200-token conversations
+    # (including user prompts >33 tokens that yield zero assistant tokens after truncation).
+    probe = f"""
+import math, os, runpy, sys
+import fire
+import nanochat.checkpoint_manager as ckpt_mod
+import nanochat.tokenizer as tok_mod
+import tasks.smoltalk as smol_mod
+import tasks.mmlu as mmlu_mod
+import tasks.gsm8k as gsm_mod
+from nanochat.gpt import GPT, GPTConfig
+from nanochat.checkpoint_manager import save_checkpoint
+
+class _FakeTok:
+    def get_vocab_size(self):
+        return 64
+    def get_bos_token_id(self):
+        return 63
+    def render_conversation(self, conv, max_tokens=2048):
+        kind = conv["kind"]
+        if kind == "long_prompt_no_assistant":
+            ids = [63] + [1] * 60 + [2] * 140
+            mask = [0] + [0] * 60 + [1] * 140
+        elif kind == "long_truncated_with_assistant":
+            ids = [63] + [3] * 10 + [4] * 190
+            mask = [0] + [0] * 10 + [1] * 190
+        else:
+            ids = [63] + [5] * 6 + [6] * 8
+            mask = [0] + [0] * 6 + [1] * 8
+        return ids[:max_tokens], mask[:max_tokens]
+
+class _FakeTask:
+    def __init__(self, *args, **kwargs):
+        self.rows = []
+        for i in range(180):
+            if i % 10 < 4:
+                self.rows.append({{"kind": "long_prompt_no_assistant"}})
+            elif i % 10 < 8:
+                self.rows.append({{"kind": "long_truncated_with_assistant"}})
+            else:
+                self.rows.append({{"kind": "short"}})
+    def __len__(self):
+        return len(self.rows)
+    def __getitem__(self, idx):
+        return self.rows[idx]
+
+fake_tok = _FakeTok()
+tok_mod.get_tokenizer = lambda: fake_tok
+ckpt_mod.get_tokenizer = lambda: fake_tok
+tok_mod.get_token_bytes = lambda device="cpu": fire.ones(64, dtype=fire.int64, device=device)
+smol_mod.SmolTalk = _FakeTask
+mmlu_mod.MMLU = _FakeTask
+gsm_mod.GSM8K = _FakeTask
+
+base_dir = {str(tmp_path)!r}
+os.environ["NANOCHAT_BASE_DIR"] = base_dir
+cfg = GPTConfig(sequence_len=32, vocab_size=64, n_layer=2, n_head=2, n_kv_head=2, n_embd=32, window_pattern="SL")
+model = GPT(cfg, device="cpu")
+model.init_weights()
+opt = model.setup_optimizer(unembedding_lr=0.008 * (64 / 524288)**0.5, embedding_lr=0.3 * (64 / 524288)**0.5, matrix_lr=0.02 * (64 / 524288)**0.5, scalar_lr=0.5 * (64 / 524288)**0.5)
+save_checkpoint(
+    os.path.join(base_dir, "base_checkpoints", "sft_guard"),
+    1,
+    model.state_dict(),
+    opt.state_dict(),
+    {{
+        "step": 1,
+        "val_bpb": 3.0,
+        "model_config": {{
+            "sequence_len": 32, "vocab_size": 64, "n_layer": 2,
+            "n_head": 2, "n_kv_head": 2, "n_embd": 32, "window_pattern": "SL",
+        }},
+        "user_config": {{
+            "embedding_lr": 0.3, "unembedding_lr": 0.008, "matrix_lr": 0.02, "scalar_lr": 0.5,
+        }},
+        "device_batch_size": 2, "max_seq_len": 32, "total_batch_size": 64,
+    }},
+    rank=0,
+)
+
+sys.argv = [
+    "scripts.chat_sft",
+    "--device-type=cpu",
+    "--model-tag=sft_guard",
+    "--load-optimizer=1",
+    "--max-seq-len=32",
+    "--device-batch-size=2",
+    "--total-batch-size=64",
+    "--num-iterations=16",
+    "--eval-every=16",
+    "--eval-tokens=64",
+    "--chatcore-every=-1",
+    "--mmlu-epochs=1",
+    "--gsm8k-epochs=1",
+]
+runpy.run_module("scripts.chat_sft", run_name="__main__")
+"""
+    env = os.environ.copy()
+    env["NANOCHAT_DTYPE"] = "float32"
+    env.setdefault("FIRE_ALLOW_NO_IGPU", "1")
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(REPO_ROOT),
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 0, f"chat_sft guard failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "Scaling LRs by 0.0110 for batch size 64" in res.stdout
+    assert "Loaded optimizer state from pretrained checkpoint" in res.stdout
+    losses = [float(m.group(1)) for m in re.finditer(r"step \d+ .*?\| loss: ([^\s|]+)", res.stdout)]
+    assert len(losses) == 15, f"Expected 15 step losses (num_iterations=16 with 1 prefetch), got {len(losses)}:\n{res.stdout}"
+    assert all(math.isfinite(v) for v in losses), f"Found non-finite SFT loss: {losses}"
+    bpb_vals = [float(m.group(1)) for m in re.finditer(r"Validation bpb: ([^\s]+)", res.stdout)]
+    assert bpb_vals and all(math.isfinite(v) for v in bpb_vals), f"Non-finite SFT val bpb: {bpb_vals}"
