@@ -841,7 +841,7 @@ def test_gpt_bf16_fused_block_forward_and_backward(monkeypatch):
     assert float(loss.item()) > 0.0
 
     if hasattr(F, "mix_rms_norm"):
-        assert mix_calls == [(fire.bfloat16, fire.bfloat16)] * cfg.n_layer
+        assert mix_calls == [(fire.bfloat16, fire.bfloat16)] * (cfg.n_layer + 1)
     if hasattr(F, "residual_rms_norm"):
         assert res_calls == [(fire.bfloat16, fire.bfloat16, fire.bfloat16)] * cfg.n_layer
 
@@ -1062,6 +1062,7 @@ def test_attention_bhtd_prerope_and_sigmoid_gated_add_parity(monkeypatch):
         with monkeypatch.context() as mp:
             mp.setattr(fa_mod, "USE_FA3", False)
             mp.setattr(flash_attn, "USE_FA3", False)
+            mp.delattr(F, "qk_rope_rms_norm", raising=False)
             mp.setattr(F, "rope_rms_norm", spy_rope, raising=False)
             mp.setattr(F, "sigmoid_gated_add", spy_sga, raising=False)
             mp.setattr(flash_attn, "flash_attn_bhtd", spy_bhtd)
@@ -1079,6 +1080,7 @@ def test_attention_bhtd_prerope_and_sigmoid_gated_add_parity(monkeypatch):
 
         # 2. Unfused (B, T, H, D) reference forward + backward.
         with monkeypatch.context() as mp:
+            mp.delattr(F, "qk_rope_rms_norm", raising=False)
             mp.delattr(F, "rope_rms_norm", raising=False)
             mp.delattr(F, "sigmoid_gated_add", raising=False)
             mp.setattr(flash_attn, "flash_attn_bhtd", spy_bhtd)
@@ -1166,3 +1168,538 @@ def test_attention_bhtd_prerope_and_sigmoid_gated_add_parity(monkeypatch):
         ):
             max_diff = float((a - b).abs().reshape(-1).max().item())
             assert max_diff < 1e-5, f"Hq={n_head} Hkv={n_kv_head} w={window_size} {label} max_abs_diff={max_diff}"
+
+
+def test_qkv_linear_fp32_grad_vs_fp8_fallback_and_muon_groups(monkeypatch):
+    """Verify fused QKV dispatch vs Float8Linear fallback, state_dict keys, and individual (768, 768) Muon groups."""
+    import fire.nn.functional as F
+    import nanochat.gpt as gpt_mod
+    from nanochat.fp8 import Float8Linear, Float8LinearConfig, convert_to_float8_training
+    from nanochat.gpt import CausalSelfAttention, GPT, GPTConfig
+
+    def _ref_qkv(x_in, wq, wk, wv):
+        return (
+            F.linear_fp32_grad(x_in, wq, None),
+            F.linear_fp32_grad(x_in, wk, None),
+            F.linear_fp32_grad(x_in, wv, None),
+        )
+
+    base_qkv = getattr(F, "qkv_linear_fp32_grad", _ref_qkv)
+
+    # 1. Standard Linear in BF16 on CUDA dispatches to F.qkv_linear_fp32_grad (MHA and GQA) and matches fallback.
+    B, T, C = 2, 8, 32
+    for n_head, n_kv_head in ((4, 4), (4, 2)):
+        head_dim = C // n_head
+        cfg = GPTConfig(sequence_len=16, vocab_size=64, n_layer=2, n_head=n_head, n_kv_head=n_kv_head, n_embd=C, window_pattern="SL")
+        fire.manual_seed(300 + n_kv_head)
+        attn_fused = CausalSelfAttention(cfg, layer_idx=0, device="cpu")
+        attn_ref = CausalSelfAttention(cfg, layer_idx=0, device="cpu")
+        with fire.no_grad():
+            for p_f, p_r in zip(attn_fused.parameters(), attn_ref.parameters()):
+                p_r.copy_(p_f)
+
+        gen = fire.Generator().manual_seed(400 + n_kv_head)
+        x_base = (fire.randn((B, T, C), generator=gen, dtype=fire.float32) * 0.5).to(fire.bfloat16)
+        angles = fire.randn((1, T, 1, head_dim // 2), generator=gen, dtype=fire.float32)
+        cos, sin = angles.cos().to(fire.bfloat16), angles.sin().to(fire.bfloat16)
+        dy = fire.randn((B, T, C), generator=gen, dtype=fire.float32).to(fire.bfloat16)
+
+        qkv_calls = []
+
+        def spy_qkv(x_in, wq, wk, wv):
+            qkv_calls.append((tuple(x_in.shape), x_in.dtype, tuple(wq.shape), tuple(wk.shape), tuple(wv.shape)))
+            return base_qkv(x_in, wq, wk, wv)
+
+        x_f = x_base.clone().requires_grad_(True)
+        x_r = x_base.clone().requires_grad_(True)
+        with monkeypatch.context() as mp:
+            mp.setattr(gpt_mod, "_is_cuda_tensor", lambda _t: True)
+            mp.setattr(F, "qkv_linear_fp32_grad", spy_qkv, raising=False)
+            y_f = attn_fused(x_f, None, (cos, sin), (T, 0), kv_cache=None)
+            (y_f * dy).float().sum().backward()
+
+        assert len(qkv_calls) == 1
+        assert qkv_calls[0] == ((B, T, C), fire.bfloat16, (C, C), (n_kv_head * head_dim, C), (n_kv_head * head_dim, C))
+
+        with monkeypatch.context() as mp:
+            mp.delattr(F, "qkv_linear_fp32_grad", raising=False)
+            y_r = attn_ref(x_r, None, (cos, sin), (T, 0), kv_cache=None)
+            (y_r * dy).float().sum().backward()
+
+        assert fire.equal(y_f, y_r)
+        assert fire.equal(x_f.grad, x_r.grad)
+        for (name, p_f), (_, p_r) in zip(attn_fused.named_parameters(), attn_ref.named_parameters()):
+            assert p_f.grad is not None and p_r.grad is not None, f"Missing grad for {name}"
+            assert fire.equal(p_f.grad, p_r.grad), f"Grad mismatch for {name}"
+
+        # Non-CUDA CPU tensor must skip F.qkv_linear_fp32_grad even when present.
+        qkv_calls.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(F, "qkv_linear_fp32_grad", spy_qkv, raising=False)
+            _ = attn_fused(x_base.clone(), None, (cos, sin), (T, 0), kv_cache=None)
+        assert qkv_calls == []
+
+    # 2. Float8Linear QKV projections must bypass F.qkv_linear_fp32_grad so FP8 training executes.
+    cfg_fp8 = GPTConfig(sequence_len=16, vocab_size=64, n_layer=2, n_head=2, n_kv_head=2, n_embd=32, window_pattern="SL")
+    attn_fp8 = CausalSelfAttention(cfg_fp8, layer_idx=0, device="cpu")
+    convert_to_float8_training(
+        attn_fp8,
+        config=Float8LinearConfig.from_recipe_name("tensorwise"),
+        module_filter_fn=lambda m, _fqn: isinstance(m, fire.nn.Linear) and m.in_features % 16 == 0 and m.out_features % 16 == 0,
+    )
+    assert isinstance(attn_fp8.c_q, Float8Linear)
+    assert isinstance(attn_fp8.c_k, Float8Linear)
+    assert isinstance(attn_fp8.c_v, Float8Linear)
+
+    fp8_qkv_calls = []
+    gen = fire.Generator().manual_seed(410)
+    x_fp8 = (fire.randn((2, 8, 32), generator=gen, dtype=fire.float32) * 0.5).to(fire.bfloat16).requires_grad_(True)
+    angles = fire.randn((1, 8, 1, 8), generator=gen, dtype=fire.float32)
+    cos_f, sin_f = angles.cos().to(fire.bfloat16), angles.sin().to(fire.bfloat16)
+    with monkeypatch.context() as mp:
+        mp.setattr(gpt_mod, "_is_cuda_tensor", lambda _t: True)
+        mp.setattr(F, "qkv_linear_fp32_grad", lambda *a, **kw: fp8_qkv_calls.append(a), raising=False)
+        mp.setattr(gpt_mod, "COMPUTE_DTYPE", fire.bfloat16)
+        import nanochat.fp8 as fp8_mod
+        mp.setattr(fp8_mod, "COMPUTE_DTYPE", fire.bfloat16)
+        y_fp8 = attn_fp8(x_fp8, None, (cos_f, sin_f), (8, 0), kv_cache=None)
+        y_fp8.float().pow(2).mean().backward()
+    assert fp8_qkv_calls == [], "Float8Linear QKV must not bypass into F.qkv_linear_fp32_grad"
+    assert fire.isfinite(y_fp8).all()
+    assert attn_fp8.c_q.weight.grad is not None and fire.isfinite(attn_fp8.c_q.weight.grad).all()
+
+    # 3. Unchanged state_dict keys (separate c_q/c_k/c_v, no backout_one leaked) and individual (768, 768) Muon groups.
+    cfg_d12 = GPTConfig(sequence_len=64, vocab_size=128, n_layer=2, n_head=6, n_kv_head=6, n_embd=768, window_pattern="SL")
+    model_d12 = GPT(cfg_d12, device="meta")
+    sd = model_d12.state_dict()
+    assert "backout_one" not in sd and "_one" not in sd and "cos" not in sd and "sin" not in sd
+    for i in range(cfg_d12.n_layer):
+        for proj in ("c_q", "c_k", "c_v", "c_proj"):
+            key = f"transformer.h.{i}.attn.{proj}.weight"
+            assert key in sd and tuple(sd[key].shape) == (768, 768)
+
+    opt_d12 = model_d12.setup_optimizer()
+    muon_groups = [g for g in opt_d12.param_groups if g["kind"] == "muon"]
+    muon_shapes = {tuple(g["params"][0].shape): len(g["params"]) for g in muon_groups}
+    assert muon_shapes[(768, 768)] == 4 * cfg_d12.n_layer
+    assert (2304, 768) not in muon_shapes
+
+
+def test_wave2_fused_gpt_ops_parity_and_fallbacks(monkeypatch):
+    """Verify qk_rope_rms_norm, embedding_cast, backout mix_rms_norm, and softcap_cross_entropy parity and fallbacks."""
+    import fire.nn.functional as F
+    import nanochat.flash_attention as fa_mod
+    import nanochat.gpt as gpt_mod
+    from nanochat.engine import KVCache
+    from nanochat.flash_attention import flash_attn
+    from nanochat.gpt import GPT, GPTConfig
+
+    def _fallback_rope_rms(x, cos, sin, scale=1.2, conj=True):
+        if hasattr(F, "rope_rms_norm"):
+            return F.rope_rms_norm(x, cos, sin, scale=scale, conj=conj)
+        half = x.shape[3] // 2
+        x1, x2 = x[..., :half], x[..., half:]
+        r1, r2 = (x1 * cos + x2 * sin, x2 * cos - x1 * sin) if conj else (x1 * cos - x2 * sin, x1 * sin + x2 * cos)
+        return F.rms_norm(fire.cat([r1, r2], dim=3), (x.shape[3],)) * scale
+
+    def _ref_qk_rope_rms_norm(q, k, cos, sin, eps=1e-6, *, scale=1.0, conj=False):
+        return _fallback_rope_rms(q, cos, sin, scale=scale, conj=conj), _fallback_rope_rms(k, cos, sin, scale=scale, conj=conj)
+
+    def _ref_embedding_cast(indices, weight, out_dtype=None):
+        out = F.embedding(weight, indices)
+        return out if (out_dtype is None or out.dtype == out_dtype) else out.to(out_dtype)
+
+    orig_bhtd = flash_attn.flash_attn_bhtd
+    orig_mix = F.mix_rms_norm
+    orig_logit_softcap = F.logit_softcap
+
+    def _ref_softcap_ce(logits, targets, cap=15.0, ignore_index=-100, reduction="mean"):
+        capped = orig_logit_softcap(logits, cap)
+        return F.cross_entropy(capped, targets, ignore_index=ignore_index, reduction=reduction)
+
+    base_qk_rope = getattr(F, "qk_rope_rms_norm", _ref_qk_rope_rms_norm)
+    base_emb_cast = getattr(F, "embedding_cast", _ref_embedding_cast)
+    base_softcap_ce = getattr(F, "softcap_cross_entropy", _ref_softcap_ce)
+
+    # Use unpadded vocab_size=64 (skip slice) and padded vocab_size=60 (slice) to verify both paths.
+    for vocab_size in (64, 60):
+        cfg = GPTConfig(sequence_len=16, vocab_size=vocab_size, n_layer=2, n_head=4, n_kv_head=2, n_embd=32, window_pattern="SL")
+        with monkeypatch.context() as mp:
+            mp.setattr(gpt_mod, "COMPUTE_DTYPE", fire.bfloat16)
+            mp.setattr(fa_mod, "USE_FA3", False)
+            mp.setattr(flash_attn, "USE_FA3", False)
+
+            fire.manual_seed(500 + vocab_size)
+            model_fused = GPT(cfg, device="cpu")
+            model_fused.init_weights()
+            assert "backout_one" not in model_fused.state_dict() and "_one" not in model_fused.__dict__
+            assert model_fused.backout_one.ndim == 0 and model_fused.backout_one.dtype == fire.float32
+            assert float(model_fused.backout_one.item()) == 1.0
+
+            model_ref = GPT(cfg, device="cpu")
+            model_ref.init_weights()
+            with fire.no_grad():
+                for p_f, p_r in zip(model_fused.parameters(), model_ref.parameters()):
+                    p_r.copy_(p_f)
+
+            idx, targets = _sample_tokens(vocab_size, batch_size=2, seq_len=12, seed=550 + vocab_size)
+
+            qk_rope_calls = []
+            bhtd_calls = []
+            emb_cast_calls = []
+            mix_calls = []
+            softcap_ce_calls = []
+            logit_softcap_calls = []
+
+            def spy_qk_rope(q_in, k_in, c_in, s_in, *args, **kwargs):
+                qk_rope_calls.append((tuple(q_in.shape), tuple(k_in.shape), tuple(c_in.shape), kwargs.get("scale"), kwargs.get("conj")))
+                return base_qk_rope(q_in, k_in, c_in, s_in, *args, **kwargs)
+
+            def spy_bhtd(q_in, k_in, v_in, *args, **kwargs):
+                bhtd_calls.append((tuple(q_in.shape), tuple(k_in.shape), tuple(v_in.shape)))
+                return orig_bhtd(q_in, k_in, v_in, *args, **kwargs)
+
+            def spy_emb_cast(indices, weight, out_dtype=None):
+                emb_cast_calls.append((tuple(indices.shape), tuple(weight.shape), out_dtype))
+                return base_emb_cast(indices, weight, out_dtype=out_dtype)
+
+            def spy_mix(stream, branch, sa, sb, *args, **kwargs):
+                mix_calls.append((tuple(stream.shape), sa.ndim, sb.ndim, kwargs.get("eps"), kwargs.get("out_dtype")))
+                return orig_mix(stream, branch, sa, sb, *args, **kwargs)
+
+            def spy_softcap_ce(logits_in, targets_in, *args, **kwargs):
+                softcap_ce_calls.append((tuple(logits_in.shape), tuple(targets_in.shape), kwargs.get("cap"), kwargs.get("ignore_index"), kwargs.get("reduction")))
+                return base_softcap_ce(logits_in, targets_in, *args, **kwargs)
+
+            def spy_logit_softcap(logits_in, cap=15.0):
+                logit_softcap_calls.append((tuple(logits_in.shape), cap))
+                return orig_logit_softcap(logits_in, cap)
+
+            # 1. Fused training forward + backward (reduction='mean').
+            with monkeypatch.context() as mp_f:
+                mp_f.setattr(gpt_mod, "_is_cuda_tensor", lambda _t: True)
+                mp_f.setattr(F, "qk_rope_rms_norm", spy_qk_rope, raising=False)
+                mp_f.setattr(flash_attn, "flash_attn_bhtd", spy_bhtd)
+                mp_f.setattr(F, "embedding_cast", spy_emb_cast, raising=False)
+                mp_f.setattr(F, "mix_rms_norm", spy_mix)
+                mp_f.setattr(F, "softcap_cross_entropy", spy_softcap_ce, raising=False)
+                mp_f.setattr(F, "logit_softcap", spy_logit_softcap)
+
+                loss_fused = model_fused(idx, targets, loss_reduction="mean")
+                loss_fused.backward()
+
+            assert len(qk_rope_calls) == cfg.n_layer
+            assert qk_rope_calls[0] == ((2, 12, 4, 8), (2, 12, 2, 8), (1, 12, 1, 4), 1.2, True)
+            assert bhtd_calls == [((2, 4, 12, 8), (2, 2, 12, 8), (2, 2, 12, 8))] * cfg.n_layer
+            assert len(emb_cast_calls) == 1 + len(model_fused.value_embeds)
+            assert all(dt == fire.bfloat16 for _, _, dt in emb_cast_calls)
+            assert len(mix_calls) == cfg.n_layer + 1
+            assert mix_calls[-1] == ((2, 12, 32), 0, 0, 1e-6, fire.bfloat16)
+            assert softcap_ce_calls == [((24, vocab_size), (24,), 15.0, -1, "mean")]
+            assert logit_softcap_calls == [], "Fused softcap_cross_entropy training path must skip F.logit_softcap"
+
+            # 2. Unfused fallback forward + backward (reduction='mean').
+            with monkeypatch.context() as mp_r:
+                mp_r.delattr(F, "qk_rope_rms_norm", raising=False)
+                mp_r.delattr(F, "embedding_cast", raising=False)
+                mp_r.delattr(F, "mix_rms_norm", raising=False)
+                mp_r.delattr(F, "softcap_cross_entropy", raising=False)
+                mp_r.setattr(F, "logit_softcap", spy_logit_softcap)
+
+                loss_ref = model_ref(idx, targets, loss_reduction="mean")
+                loss_ref.backward()
+
+            assert len(logit_softcap_calls) == 1
+            assert abs(float(loss_fused.item()) - float(loss_ref.item())) < 1e-3
+            assert model_fused.backout_lambda.grad is not None and model_ref.backout_lambda.grad is not None
+            for (name, p_f), (_, p_r) in zip(model_fused.named_parameters(), model_ref.named_parameters()):
+                assert p_f.grad is not None and p_r.grad is not None, f"Missing grad for {name}"
+                max_diff = float((p_f.grad.float() - p_r.grad.float()).abs().reshape(-1).max().item())
+                assert max_diff < 5e-2, f"vocab={vocab_size} grad.{name} max_abs_diff={max_diff}"
+
+            # 3. Fused reduction='none' and inference (targets=None -> uses F.logit_softcap, skips softcap_cross_entropy).
+            softcap_ce_calls.clear()
+            logit_softcap_calls.clear()
+            with fire.no_grad(), monkeypatch.context() as mp_e:
+                mp_e.setattr(gpt_mod, "_is_cuda_tensor", lambda _t: True)
+                mp_e.setattr(F, "qk_rope_rms_norm", spy_qk_rope, raising=False)
+                mp_e.setattr(F, "embedding_cast", spy_emb_cast, raising=False)
+                mp_e.setattr(F, "softcap_cross_entropy", spy_softcap_ce, raising=False)
+                mp_e.setattr(F, "logit_softcap", spy_logit_softcap)
+
+                loss_none = model_fused(idx, targets, loss_reduction="none")
+                logits_inf = model_fused(idx, targets=None)
+
+            assert tuple(loss_none.shape) == (24,)
+            assert softcap_ce_calls == [((24, vocab_size), (24,), 15.0, -1, "none")]
+            assert tuple(logits_inf.shape) == (2, 12, vocab_size)
+            assert logit_softcap_calls == [((2, 12, vocab_size), 15)]
+
+            # 4. KVCache inference must remain untouched (no qk_rope_rms_norm and no flash_attn_bhtd).
+            qk_rope_calls.clear()
+            bhtd_calls.clear()
+            kv = KVCache(2, cfg.n_kv_head, cfg.sequence_len, cfg.n_embd // cfg.n_head, cfg.n_layer, device="cpu", dtype=fire.bfloat16)
+            with fire.no_grad(), monkeypatch.context() as mp_kv:
+                mp_kv.setattr(F, "qk_rope_rms_norm", spy_qk_rope, raising=False)
+                mp_kv.setattr(flash_attn, "flash_attn_bhtd", spy_bhtd)
+                out_pre = model_fused(idx[:, :6], kv_cache=kv)
+                out_dec = model_fused(idx[:, 6:7], kv_cache=kv)
+            assert qk_rope_calls == []
+            assert bhtd_calls == []
+            assert tuple(out_pre.shape) == (2, 6, vocab_size)
+            assert tuple(out_dec.shape) == (2, 1, vocab_size)
+
+    # 5. Regression: backout_one moves cleanly with GPT.to() and skip_init while staying absent from state_dict().
+    cfg_mv = GPTConfig(sequence_len=16, vocab_size=64, n_layer=2, n_head=2, n_kv_head=2, n_embd=32, window_pattern="SL")
+    m_skip = fire.nn.utils.skip_init(GPT, cfg_mv, device="cpu")
+    assert str(m_skip.backout_one.device) == "cpu"
+    assert "backout_one" not in m_skip.state_dict()
+    assert any(name == "backout_one" for name, _ in m_skip.named_buffers())
+    m_cpu = GPT(cfg_mv, device="cpu")
+    m_cpu.to(dtype=fire.bfloat16)
+    assert m_cpu.backout_one.dtype == fire.bfloat16
+    assert "backout_one" not in m_cpu.state_dict()
+    assert "_one" not in m_cpu.__dict__
+
+
+def test_fp8_module_filter_and_native_fp8_quantize(monkeypatch):
+    """Verify base_train fp8_module_filter exclusions, single-sync loop, and native F.fp8_quantize fast path + fallback."""
+    import fire.nn as nn
+    import fire.nn.functional as F
+    import nanochat.fp8 as fp8_mod
+    from nanochat.fp8 import Float8Linear, Float8LinearConfig, _Float8Matmul, _to_fp8, convert_to_float8_training
+    from nanochat.gpt import GPT, GPTConfig, Linear
+
+    # 1. Extract and execute the real fp8_module_filter from scripts/base_train.py.
+    base_train_path = REPO_ROOT / "scripts" / "base_train.py"
+    base_train_src = base_train_path.read_text(encoding="utf-8")
+    tree = ast.parse(base_train_src, filename=str(base_train_path))
+    filter_node = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "fp8_module_filter"
+    )
+    ns = {"nn": nn}
+    exec(compile(ast.Module(body=[filter_node], type_ignores=[]), str(base_train_path), "exec"), ns)
+    fp8_module_filter = ns["fp8_module_filter"]
+
+    # Explicit exclusions must reject lm_head, smear_gate, and *.ve_gate even when dims >= 128 and % 16 == 0.
+    big_linear = Linear(128, 128, bias=False, device="meta")
+    assert fp8_module_filter(big_linear, "lm_head") is False
+    assert fp8_module_filter(big_linear, "smear_gate") is False
+    assert fp8_module_filter(big_linear, "transformer.h.0.attn.ve_gate") is False
+    assert fp8_module_filter(big_linear, "transformer.h.11.attn.ve_gate") is False
+    assert fp8_module_filter(big_linear, "transformer.h.0.attn.c_q") is True
+    assert fp8_module_filter(Linear(64, 128, bias=False, device="meta"), "transformer.h.0.attn.c_q") is False
+    assert fp8_module_filter(Linear(130, 128, bias=False, device="meta"), "transformer.h.0.attn.c_q") is False
+
+    # End-to-end conversion on a 128-wide GPT keeps lm_head, smear_gate, and ve_gate in full precision.
+    cfg = GPTConfig(sequence_len=32, vocab_size=128, n_layer=2, n_head=2, n_kv_head=2, n_embd=128, window_pattern="SL")
+    model = GPT(cfg, device="meta")
+    convert_to_float8_training(model, config=Float8LinearConfig.from_recipe_name("tensorwise"), module_filter_fn=fp8_module_filter)
+    assert type(model.lm_head) is Linear
+    assert type(model.smear_gate) is Linear
+    for block in model.transformer.h:
+        assert isinstance(block.attn.c_q, Float8Linear)
+        assert isinstance(block.attn.c_k, Float8Linear)
+        assert isinstance(block.attn.c_v, Float8Linear)
+        assert isinstance(block.attn.c_proj, Float8Linear)
+        assert isinstance(block.mlp.c_fc, Float8Linear)
+        assert isinstance(block.mlp.c_proj, Float8Linear)
+        if block.attn.ve_gate is not None:
+            assert type(block.attn.ve_gate) is Linear
+
+    # 2. Verify scripts/base_train.py removed redundant per-step double synchronize().
+    while_loops = [n for n in tree.body if isinstance(n, ast.While)]
+    assert len(while_loops) == 1
+    sync_calls_in_loop = [
+        n for n in ast.walk(while_loops[0])
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "synchronize"
+    ]
+    assert len(sync_calls_in_loop) == 1, f"Expected 1 conditional synchronize() inside training loop, got {len(sync_calls_in_loop)}"
+
+    # 3. Verify _Float8Matmul native F.fp8_quantize path (2-tuple return, zero _to_col_major) + FireError fallback.
+    gen = fire.Generator().manual_seed(601)
+    x_base = fire.randn((32, 16), generator=gen, dtype=fire.bfloat16)
+    w_base = fire.randn((48, 16), generator=gen, dtype=fire.float32)
+    dy = fire.randn((32, 48), generator=gen, dtype=fire.bfloat16)
+
+    # Pure-Fire reference
+    x_ref = x_base.clone().requires_grad_(True)
+    w_ref = fire.nn.Parameter(w_base.clone())
+    with monkeypatch.context() as mp:
+        mp.delattr(F, "fp8_quantize", raising=False)
+        y_ref = _Float8Matmul.apply(x_ref, w_ref)
+        (y_ref * dy).float().sum().backward()
+
+    # Native F.fp8_quantize path (2-tuple return matching Fire R09 contract)
+    quant_calls = []
+    col_major_calls = []
+    scaled_mm_calls = []
+
+    def fake_fp8_quantize(t, fp8_dtype, *, transpose=False):
+        quant_calls.append((tuple(t.shape), fp8_dtype, bool(transpose)))
+        q, inv = _to_fp8(t, fp8_dtype)
+        return (q.t().contiguous(), inv) if transpose else (q, inv)
+
+    orig_to_col_major = fp8_mod._to_col_major
+    orig_scaled_mm = fire._scaled_mm
+
+    def spy_to_col_major(t):
+        col_major_calls.append(tuple(t.shape))
+        return orig_to_col_major(t)
+
+    def spy_scaled_mm(a, b, *args, **kwargs):
+        scaled_mm_calls.append((tuple(a.shape), tuple(a.strides), a.dtype, tuple(b.shape), tuple(b.strides), b.dtype, kwargs.get("out_dtype")))
+        return orig_scaled_mm(a, b, *args, **kwargs)
+
+    x_nat = x_base.clone().requires_grad_(True)
+    w_nat = fire.nn.Parameter(w_base.clone())
+    with monkeypatch.context() as mp:
+        mp.setattr(fp8_mod, "_use_native_fp8_quantize", lambda _t: True)
+        mp.setattr(fp8_mod, "_to_col_major", spy_to_col_major)
+        mp.setattr(fire, "_scaled_mm", spy_scaled_mm)
+        mp.setattr(F, "fp8_quantize", fake_fp8_quantize, raising=False)
+        y_nat = _Float8Matmul.apply(x_nat, w_nat)
+        (y_nat * dy).float().sum().backward()
+
+    assert col_major_calls == [], "Native F.fp8_quantize path must not call _to_col_major"
+    assert quant_calls == [
+        ((32, 16), fire.float8_e4m3fn, False),
+        ((48, 16), fire.float8_e4m3fn, False),
+        ((32, 16), fire.float8_e4m3fn, True),
+        ((48, 16), fire.float8_e4m3fn, True),
+        ((32, 48), fire.float8_e5m2, False),
+        ((32, 48), fire.float8_e5m2, True),
+    ]
+    assert len(scaled_mm_calls) == 3
+    for a_sh, a_st, a_dt, b_sh, b_st, b_dt, _ in scaled_mm_calls:
+        assert a_st == (a_sh[1], 1), f"Expected row-major A stride {(a_sh[1], 1)}, got {a_st}"
+        assert b_st == (1, b_sh[0]), f"Expected col-major B stride {(1, b_sh[0])}, got {b_st}"
+        assert (a_dt, b_dt) != (fire.float8_e5m2, fire.float8_e5m2)
+    assert scaled_mm_calls[0][6] == x_nat.dtype
+    assert scaled_mm_calls[1][6] == x_nat.dtype
+    assert scaled_mm_calls[2][6] == w_nat.dtype
+    assert fire.equal(y_nat, y_ref)
+    assert fire.equal(x_nat.grad, x_ref.grad)
+    assert fire.equal(w_nat.grad, w_ref.grad)
+
+    # no_grad must skip transpose=True quantizations entirely.
+    quant_calls.clear()
+    with fire.no_grad(), monkeypatch.context() as mp:
+        mp.setattr(fp8_mod, "_use_native_fp8_quantize", lambda _t: True)
+        mp.setattr(F, "fp8_quantize", fake_fp8_quantize, raising=False)
+        y_ng = _Float8Matmul.apply(x_nat, w_nat)
+    assert quant_calls == [
+        ((32, 16), fire.float8_e4m3fn, False),
+        ((48, 16), fire.float8_e4m3fn, False),
+    ]
+    assert fire.equal(y_ng, y_ref)
+
+    # FireError(code="BACKEND_UNAVAILABLE") falls back cleanly; non-availability errors must re-raise.
+    def failing_fp8_quantize(t, fp8_dtype, *, transpose=False):
+        raise fp8_mod._FIRE_ERROR("fp8 quantize unavailable", code="BACKEND_UNAVAILABLE")
+
+    x_fb = x_base.clone().requires_grad_(True)
+    w_fb = fire.nn.Parameter(w_base.clone())
+    with monkeypatch.context() as mp:
+        mp.setattr(fp8_mod, "_use_native_fp8_quantize", lambda _t: True)
+        mp.setattr(fp8_mod, "_to_col_major", spy_to_col_major)
+        mp.setattr(F, "fp8_quantize", failing_fp8_quantize, raising=False)
+        y_fb = _Float8Matmul.apply(x_fb, w_fb)
+        (y_fb * dy).float().sum().backward()
+
+    assert len(col_major_calls) == 2
+    assert fire.equal(y_fb, y_ref)
+    assert fire.equal(x_fb.grad, x_ref.grad)
+    assert fire.equal(w_fb.grad, w_ref.grad)
+
+    def oom_fp8_quantize(t, fp8_dtype, *, transpose=False):
+        raise fp8_mod._FIRE_ERROR("CUDA OOM", code="OUT_OF_MEMORY")
+
+    raised_oom = False
+    with monkeypatch.context() as mp:
+        mp.setattr(fp8_mod, "_use_native_fp8_quantize", lambda _t: True)
+        mp.setattr(F, "fp8_quantize", oom_fp8_quantize, raising=False)
+        try:
+            _Float8Matmul.apply(x_base.clone().requires_grad_(True), fire.nn.Parameter(w_base.clone()))
+        except fp8_mod._FIRE_ERROR as exc:
+            raised_oom = getattr(exc, "code", None) == "OUT_OF_MEMORY"
+    assert raised_oom, "Non-BACKEND_UNAVAILABLE FireError must not be swallowed"
+
+    # 4. Float8Linear.from_float preserves fp32_out and outputs fp32 under FP16 compute (no FP16 overflow).
+    for block in model.transformer.h:
+        assert block.mlp.c_proj.fp32_out is True
+        assert block.mlp.c_fc.fp32_out is False
+    lin_fp32 = Linear(16, 16, bias=False, device="cpu", fp32_out=True)
+    with fire.no_grad():
+        lin_fp32.weight.fill_(20.0)
+    fp8_fp32 = Float8Linear.from_float(lin_fp32)
+    assert fp8_fp32.fp32_out is True
+    fp8_mm_out_dtypes = []
+
+    def spy_mm_fp32(a, b, *args, **kwargs):
+        fp8_mm_out_dtypes.append(kwargs.get("out_dtype"))
+        return orig_scaled_mm(a, b, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fp8_mod, "COMPUTE_DTYPE", fire.float16)
+        mp.setattr(fire, "_scaled_mm", spy_mm_fp32)
+        big_in = fire.full((2, 16, 16), 300.0, dtype=fire.float16)
+        big_out = fp8_fp32(big_in)
+    assert fp8_mm_out_dtypes == [fire.float32]
+    assert big_out.dtype == fire.float32 and fire.isfinite(big_out).all()
+
+    # 5. Extract and test disable_fp8(model): normal exit, body exception, and mid-swap failure restore.
+    from contextlib import contextmanager
+    disable_node = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "disable_fp8"
+    )
+    dis_ns = {"contextmanager": contextmanager, "Linear": Linear}
+    exec(compile(ast.Module(body=[disable_node], type_ignores=[]), str(base_train_path), "exec"), dis_ns)
+    disable_fp8 = dis_ns["disable_fp8"]
+
+    orig_fp8 = [
+        (block.attn.c_q, block.attn.c_k, block.attn.c_v, block.attn.c_proj, block.mlp.c_fc, block.mlp.c_proj)
+        for block in model.transformer.h
+    ]
+    with disable_fp8(model):
+        for block, saved_tuple in zip(model.transformer.h, orig_fp8):
+            cur = (block.attn.c_q, block.attn.c_k, block.attn.c_v, block.attn.c_proj, block.mlp.c_fc, block.mlp.c_proj)
+            for mod_now, mod_orig in zip(cur, saved_tuple):
+                assert type(mod_now) is Linear and mod_now.weight is mod_orig.weight
+            assert block.mlp.c_proj.fp32_out is True and block.mlp.c_fc.fp32_out is False
+    for block, saved_tuple in zip(model.transformer.h, orig_fp8):
+        cur = (block.attn.c_q, block.attn.c_k, block.attn.c_v, block.attn.c_proj, block.mlp.c_fc, block.mlp.c_proj)
+        assert all(a is b for a, b in zip(cur, saved_tuple))
+
+    body_raised = False
+    try:
+        with disable_fp8(model):
+            assert type(model.transformer.h[0].attn.c_q) is Linear
+            raise RuntimeError("eval boom")
+    except RuntimeError:
+        body_raised = True
+    assert body_raised
+    for block, saved_tuple in zip(model.transformer.h, orig_fp8):
+        cur = (block.attn.c_q, block.attn.c_k, block.attn.c_v, block.attn.c_proj, block.mlp.c_fc, block.mlp.c_proj)
+        assert all(a is b for a, b in zip(cur, saved_tuple))
+
+    calls_seen = {"n": 0}
+    def flaky_linear(*args, **kwargs):
+        calls_seen["n"] += 1
+        if calls_seen["n"] == 3:
+            raise RuntimeError("mid-swap failure")
+        return Linear(*args, **kwargs)
+
+    dis_ns["Linear"] = flaky_linear
+    swap_raised = False
+    try:
+        with disable_fp8(model):
+            pass
+    except RuntimeError:
+        swap_raised = True
+    finally:
+        dis_ns["Linear"] = Linear
+    assert swap_raised
+    for block, saved_tuple in zip(model.transformer.h, orig_fp8):
+        cur = (block.attn.c_q, block.attn.c_k, block.attn.c_v, block.attn.c_proj, block.mlp.c_fc, block.mlp.c_proj)
+        assert all(a is b for a, b in zip(cur, saved_tuple))

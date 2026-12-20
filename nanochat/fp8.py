@@ -7,11 +7,17 @@ float8_e5m2 (gradients) via fire._scaled_mm.
 
 import fire
 import fire.nn as nn
+import fire.nn.functional as F
 
 from nanochat.common import COMPUTE_DTYPE
 
 # Avoid division by zero when computing scale from an all-zeros tensor
 EPS = 1e-12
+_FIRE_ERROR = getattr(fire, "FireError", RuntimeError)
+
+
+def _use_native_fp8_quantize(x):
+    return hasattr(F, "fp8_quantize") and str(x.device).startswith("cuda")
 
 
 @fire.no_grad()
@@ -59,13 +65,35 @@ class _Float8Matmul(fire.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, input_2d, weight):
+    def forward(ctx, input_2d, weight, *, out_dtype=None):
+        needs_grad = getattr(ctx, "needs_input_grad", None)
+        need_bwd = any(needs_grad) if needs_grad is not None else fire.is_grad_enabled()
         # Quantize both operands to e4m3 (higher precision format)
-        input_fp8, input_inv = _to_fp8(input_2d, fire.float8_e4m3fn)
-        weight_fp8, weight_inv = _to_fp8(weight, fire.float8_e4m3fn)
+        used_native = False
+        if _use_native_fp8_quantize(input_2d) and _use_native_fp8_quantize(weight):
+            try:
+                input_fp8, input_inv = F.fp8_quantize(input_2d, fire.float8_e4m3fn)
+                weight_fp8, weight_inv = F.fp8_quantize(weight, fire.float8_e4m3fn)
+                if need_bwd:
+                    in_t, in_t_inv = F.fp8_quantize(input_2d, fire.float8_e4m3fn, transpose=True)
+                    w_t, w_t_inv = F.fp8_quantize(weight, fire.float8_e4m3fn, transpose=True)
+                used_native = True
+            except _FIRE_ERROR as exc:
+                if getattr(exc, "code", None) != "BACKEND_UNAVAILABLE":
+                    raise
+                used_native = False
+
         ctx.input_dtype = input_2d.dtype
         ctx.weight_dtype = weight.dtype
-        ctx.save_for_backward(input_fp8, input_inv, weight_fp8, weight_inv)
+        ctx.saved_transposed = used_native
+        if used_native:
+            if need_bwd:
+                ctx.save_for_backward(in_t, in_t_inv, w_t, w_t_inv)
+        else:
+            input_fp8, input_inv = _to_fp8(input_2d, fire.float8_e4m3fn)
+            weight_fp8, weight_inv = _to_fp8(weight, fire.float8_e4m3fn)
+            if need_bwd:
+                ctx.save_for_backward(input_fp8, input_inv, weight_fp8, weight_inv)
 
         # output = input @ weight.T
         # input_fp8 is [B, K] contiguous = row-major (good for first arg)
@@ -76,7 +104,7 @@ class _Float8Matmul(fire.autograd.Function):
             weight_fp8.t(),
             scale_a=input_inv,
             scale_b=weight_inv,
-            out_dtype=input_2d.dtype,
+            out_dtype=input_2d.dtype if out_dtype is None else out_dtype,
             # use_fast_accum=True accumulates the dot products in lower precision.
             # Slightly less accurate but measurably faster. Standard practice for
             # the forward pass; we use False in backward for more precise gradients.
@@ -86,37 +114,48 @@ class _Float8Matmul(fire.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        in_fp8, in_inv, w_fp8, w_inv = ctx.saved_tensors
+        if ctx.saved_transposed:
+            in_t, in_inv, w_t, w_inv = ctx.saved_tensors
+            # in_t [K, B] and w_t [K, N] are contiguous row-major, so .t() yields
+            # zero-copy column-major views [B, K] and [N, K] for _scaled_mm.
+            w_col = w_t.t()
+            in_col = in_t.t()
+        else:
+            in_fp8, in_inv, w_fp8, w_inv = ctx.saved_tensors
+            w_col = _to_col_major(w_fp8)
+            in_col = _to_col_major(in_fp8)
 
-        # GEMM 1: grad_input = grad_output @ weight
-        # Shapes: [B, N] @ [N, K] -> [B, K]
-        # Gradients use e5m2 (wider range), weights use e4m3 (higher precision)
-        go_fp8, go_inv = _to_fp8(grad_output, fire.float8_e5m2)
-        # go_fp8 is [B, N] contiguous = row-major, good for first arg
-        # w_fp8 is [N, K] contiguous = row-major, need column-major for second arg
-        w_col = _to_col_major(w_fp8)
+        # Gradients use e5m2 (wider range), weights/inputs use e4m3 (higher precision)
+        go_fp8 = go_inv = go_T = go_T_inv = None
+        if _use_native_fp8_quantize(grad_output):
+            try:
+                go_fp8, go_inv = F.fp8_quantize(grad_output, fire.float8_e5m2)
+                go_T, go_T_inv = F.fp8_quantize(grad_output, fire.float8_e5m2, transpose=True)
+            except _FIRE_ERROR as exc:
+                if getattr(exc, "code", None) != "BACKEND_UNAVAILABLE":
+                    raise
+                go_fp8 = None
+        if go_fp8 is None:
+            go_fp8, go_inv = _to_fp8(grad_output, fire.float8_e5m2)
+            go_T, go_T_inv = go_fp8.t().contiguous(), go_inv
+
+        # GEMM 1: grad_input = grad_output @ weight ([B, N] @ [N, K] -> [B, K])
         grad_input = fire._scaled_mm(
             go_fp8,
             w_col,
             scale_a=go_inv,
             scale_b=w_inv,
-            out_dtype=grad_output.dtype,
+            out_dtype=ctx.input_dtype,
             use_fast_accum=False,
         )
 
-        # GEMM 2: grad_weight = grad_output.T @ input
-        # Shapes: [N, B] @ [B, K] -> [N, K]
-        # go_fp8 is [B, N] contiguous, we need go.T = [N, B] as first arg.
-        # Transposing gives column-major, but first arg needs row-major,
-        # so we must call .contiguous() to physically rearrange the memory.
-        go_T = go_fp8.t().contiguous()  # [N, B] row-major
-        in_col = _to_col_major(in_fp8)    # [B, K] column-major
+        # GEMM 2: grad_weight = grad_output.T @ input ([N, B] @ [B, K] -> [N, K])
         grad_weight = fire._scaled_mm(
             go_T,
             in_col,
-            scale_a=go_inv,
+            scale_a=go_T_inv,
             scale_b=in_inv,
-            out_dtype=grad_output.dtype,
+            out_dtype=ctx.weight_dtype,
             use_fast_accum=False,
         )
 
@@ -136,10 +175,11 @@ class Float8Linear(nn.Linear):
     Only the matmul is performed in FP8 via the _Float8Matmul autograd function.
     """
 
-    def __init__(self, in_features, out_features, bias=True, **kwargs):
+    def __init__(self, in_features, out_features, bias=True, fp32_out=False, **kwargs):
         super().__init__(in_features, out_features, bias=bias, **kwargs)
         self.in_features = in_features
         self.out_features = out_features
+        self.fp32_out = bool(fp32_out)
 
     def forward(self, input):
         # Cast input to COMPUTE_DTYPE (typically bf16) since _scaled_mm expects
@@ -148,7 +188,8 @@ class Float8Linear(nn.Linear):
         # _scaled_mm only works on 2D tensors, so flatten batch dimensions
         orig_shape = input.shape
         input_2d = input.reshape(-1, orig_shape[-1])
-        output = _Float8Matmul.apply(input_2d, self.weight)
+        out_dtype = fire.float32 if (self.fp32_out and input_2d.dtype == fire.float16) else input_2d.dtype
+        output = _Float8Matmul.apply(input_2d, self.weight, out_dtype=out_dtype)
         output = output.reshape(*orig_shape[:-1], output.shape[-1])
         if self.bias is not None:
             output = output + self.bias.to(output.dtype)
@@ -164,7 +205,13 @@ class Float8Linear(nn.Linear):
         """
         in_features = getattr(mod, "in_features", mod.weight.shape[1])
         out_features = getattr(mod, "out_features", mod.weight.shape[0])
-        new_mod = cls(in_features, out_features, bias=False, device="meta")
+        new_mod = cls(
+            in_features,
+            out_features,
+            bias=False,
+            fp32_out=bool(getattr(mod, "fp32_out", False)),
+            device="meta",
+        )
         new_mod.weight = mod.weight
         new_mod.bias = mod.bias
         return new_mod

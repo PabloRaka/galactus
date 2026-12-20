@@ -43,6 +43,9 @@ class GPTConfig:
 def norm(x):
     return F.rms_norm(x, (x.size(-1),)) # note that this will run in bf16, seems ok
 
+def _is_cuda_tensor(x):
+    return str(x.device).startswith("cuda")
+
 class Linear(nn.Linear):
     """nn.Linear that preserves FP32 master weights while running matmuls in activation dtype."""
     def __init__(self, in_features, out_features, bias=True, device=None, dtype=None, fp32_out=False):
@@ -100,9 +103,25 @@ class CausalSelfAttention(nn.Module):
 
         # Project the input to get queries, keys, and values
         # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
-        q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
-        k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
-        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
+        if (
+            hasattr(F, "qkv_linear_fp32_grad")
+            and type(self.c_q) is Linear
+            and type(self.c_k) is Linear
+            and type(self.c_v) is Linear
+            and self.c_q.bias is None
+            and self.c_k.bias is None
+            and self.c_v.bias is None
+            and x.dtype in (fire.float16, fire.bfloat16)
+            and _is_cuda_tensor(x)
+        ):
+            q, k, v = F.qkv_linear_fp32_grad(x, self.c_q.weight, self.c_k.weight, self.c_v.weight)
+            q = q.view(B, T, self.n_head, self.head_dim)
+            k = k.view(B, T, self.n_kv_head, self.head_dim)
+            v = v.view(B, T, self.n_kv_head, self.head_dim)
+        else:
+            q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
+            k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
+            v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
 
         # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
         if ve is not None:
@@ -117,7 +136,15 @@ class CausalSelfAttention(nn.Module):
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
         cos, sin = cos_sin
         use_fa3 = _flash_attention.USE_FA3 or getattr(flash_attn, "USE_FA3", False)
-        if kv_cache is None and hasattr(F, "rope_rms_norm") and not use_fa3:
+        if kv_cache is None and not use_fa3 and hasattr(F, "qk_rope_rms_norm"):
+            # Dual QK-RoPE-RMSNorm in contiguous (B, T, H, D) with zero-copy transposed views into SDPA
+            q, k = F.qk_rope_rms_norm(q, k, cos, sin, scale=1.2, conj=True)
+            y = flash_attn.flash_attn_bhtd(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                causal=True, window_size=window_size,
+            )
+            y = y.transpose(1, 2).contiguous().view(B, T, -1)
+        elif kv_cache is None and hasattr(F, "rope_rms_norm") and not use_fa3:
             # Pre-RoPE (B, H, T, D) training fast path: fuse transpose into rope_rms_norm output
             cos_bhtd, sin_bhtd = cos.transpose(1, 2), sin.transpose(1, 2)
             q = F.rope_rms_norm(q.transpose(1, 2), cos_bhtd, sin_bhtd, scale=1.2, conj=True)
@@ -255,6 +282,7 @@ class GPT(nn.Module):
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim, device=device)
         self.register_buffer("cos", cos, persistent=False) # persistent=False means it's not saved to the checkpoint
         self.register_buffer("sin", sin, persistent=False)
+        self.register_buffer("backout_one", fire.ones((), dtype=fire.float32, device=device), persistent=False)
 
     @fire.no_grad()
     def init_weights(self):
@@ -316,6 +344,7 @@ class GPT(nn.Module):
         head_dim = self.config.n_embd // self.config.n_head
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim, device=self.get_device())
         self.cos, self.sin = cos, sin
+        self.backout_one = fire.ones((), dtype=fire.float32, device=self.get_device())
 
         # Cast embeddings to COMPUTE_DTYPE: optimizer can tolerate reduced-precision
         # embeddings and it saves memory. Exception: fp16 requires fp32 embeddings
@@ -565,8 +594,12 @@ class GPT(nn.Module):
         cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
 
         # Embed the tokens
-        x = self.transformer.wte(idx) # embed current token
-        x = x.to(COMPUTE_DTYPE) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
+        use_embedding_cast = hasattr(F, "embedding_cast") and _is_cuda_tensor(idx)
+        if use_embedding_cast:
+            x = F.embedding_cast(idx, self.transformer.wte.weight, out_dtype=COMPUTE_DTYPE)
+        else:
+            x = self.transformer.wte(idx) # embed current token
+            x = x.to(COMPUTE_DTYPE) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
         x = norm(x)
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)
@@ -598,7 +631,12 @@ class GPT(nn.Module):
         x_backout = None
         use_fused_block = COMPUTE_DTYPE in (fire.float16, fire.bfloat16) and hasattr(F, "mix_rms_norm")
         for i, block in enumerate(self.transformer.h):
-            ve = self.value_embeds[str(i)](idx).to(COMPUTE_DTYPE) if str(i) in self.value_embeds else None
+            key = str(i)
+            if key in self.value_embeds:
+                ve_mod = self.value_embeds[key]
+                ve = F.embedding_cast(idx, ve_mod.weight, out_dtype=COMPUTE_DTYPE) if use_embedding_cast else ve_mod(idx).to(COMPUTE_DTYPE)
+            else:
+                ve = None
             if use_fused_block:
                 skip = (x0, self.resid_lambdas[i], self.x0_lambdas[i])
                 x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, skip=skip)
@@ -608,14 +646,33 @@ class GPT(nn.Module):
             if i == backout_layer:
                 x_backout = x
         # Subtract mid-layer residual to remove low-level features before logit projection
-        if x_backout is not None:
-            x = x - self.backout_lambda.to(x.dtype) * x_backout
-        x = norm(x).to(COMPUTE_DTYPE)
+        if x_backout is not None and use_fused_block:
+            _, x = F.mix_rms_norm(x, x_backout, self.backout_one, -self.backout_lambda[0], eps=1e-6, out_dtype=COMPUTE_DTYPE)
+        else:
+            if x_backout is not None:
+                x = x - self.backout_lambda.to(x.dtype) * x_backout
+            x = norm(x).to(COMPUTE_DTYPE)
 
         # Forward the lm_head (compute logits)
         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
         logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
-        logits = logits[..., :self.config.vocab_size] # slice to remove padding
+        if logits.size(-1) != self.config.vocab_size:
+            logits = logits[..., :self.config.vocab_size] # slice to remove padding
+
+        if (
+            targets is not None
+            and hasattr(F, "softcap_cross_entropy")
+            and _is_cuda_tensor(logits)
+            and logits.dtype in (fire.float16, fire.bfloat16)
+        ):
+            return F.softcap_cross_entropy(
+                logits.reshape(-1, logits.size(-1)),
+                targets.reshape(-1),
+                cap=float(softcap),
+                ignore_index=-1,
+                reduction=loss_reduction,
+            )
+
         if hasattr(F, "logit_softcap"):
             logits = F.logit_softcap(logits, softcap)
         else:

@@ -84,7 +84,7 @@ master_process = ddp_rank == 0 # this process will do logging, checkpointing etc
 synchronize = fire.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = fire.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
 if device_type == "cuda":
-    gpu_device_name = fire.cuda.get_device_name(0)
+    gpu_device_name = fire.cuda.get_device_name(ddp_local_rank)
     gpu_peak_flops = get_peak_flops(gpu_device_name)
     print0(f"GPU: {gpu_device_name} | Peak FLOPS (BF16): {gpu_peak_flops:.2e}")
 else:
@@ -155,9 +155,11 @@ if args.fp8:
         from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training
         import fire.nn as nn
 
-        # Filter: dims must be divisible by 16 (FP8 hardware requirement) and large enough
+        # Filter: dims must be divisible by 16 (FP8 hardware requirement), large enough, and numerically stable
         def fp8_module_filter(mod: nn.Module, fqn: str) -> bool:
             if not isinstance(mod, nn.Linear):
+                return False
+            if fqn in ("lm_head", "smear_gate") or fqn.endswith(".ve_gate"):
                 return False
             if mod.in_features % 16 != 0 or mod.out_features % 16 != 0:
                 return False
@@ -170,7 +172,7 @@ if args.fp8:
         convert_to_float8_training(model, config=fp8_config, module_filter_fn=fp8_module_filter)
         num_fp8 = sum(1 for m in model.modules() if 'Float8' in type(m).__name__)
         num_skipped = num_linear - num_fp8
-        print0(f"FP8 training enabled ({args.fp8_recipe} scaling) - converted {num_fp8}/{num_linear} linear layers, skipped {num_skipped} (too small)")
+        print0(f"FP8 training enabled ({args.fp8_recipe} scaling) - converted {num_fp8}/{num_linear} linear layers, skipped {num_skipped} (filtered/too small)")
 
 # Context manager to temporarily disable FP8 so that model evaluation remains in BF16
 @contextmanager
@@ -198,25 +200,26 @@ def disable_fp8(model):
 
     # Swap Float8Linear -> Linear (our custom class that casts weights to match input dtype)
     # Use device="meta" to avoid VRAM spike - the weight tensor will be swapped in afterwards
-    for parent, attr_name, fp8_module in fp8_locations:
-        linear = Linear(
-            fp8_module.in_features,
-            fp8_module.out_features,
-            bias=fp8_module.bias is not None,
-            device="meta",  # Use meta device to avoid unnecessary VRAM allocation
-            dtype=fp8_module.weight.dtype,
-            fp32_out=(attr_name == "c_proj" and type(parent).__name__ == "MLP"),
-        )
-        linear.weight = fp8_module.weight  # share, don't copy
-        if fp8_module.bias is not None:
-            linear.bias = fp8_module.bias
-        setattr(parent, attr_name, linear)
-
+    swapped = []
     try:
+        for parent, attr_name, fp8_module in fp8_locations:
+            linear = Linear(
+                fp8_module.in_features,
+                fp8_module.out_features,
+                bias=fp8_module.bias is not None,
+                device="meta",  # Use meta device to avoid unnecessary VRAM allocation
+                dtype=fp8_module.weight.dtype,
+                fp32_out=getattr(fp8_module, "fp32_out", attr_name == "c_proj" and type(parent).__name__ == "MLP"),
+            )
+            linear.weight = fp8_module.weight  # share, don't copy
+            if fp8_module.bias is not None:
+                linear.bias = fp8_module.bias
+            setattr(parent, attr_name, linear)
+            swapped.append((parent, attr_name, fp8_module))
         yield
     finally:
-        # Restore Float8Linear modules
-        for parent, attr_name, fp8_module in fp8_locations:
+        # Restore Float8Linear modules (even if swapping failed partway through)
+        for parent, attr_name, fp8_module in reversed(swapped):
             setattr(parent, attr_name, fp8_module)
 
 orig_model = model # kept for checkpoint saving and evaluation/sampling
@@ -387,9 +390,11 @@ print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 
 # Go!
+synchronize()
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
+    ran_aux_block = False
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
@@ -408,6 +413,7 @@ while True:
             "val/bpb": val_bpb,
         })
         model.train()
+        ran_aux_block = True
 
     # once in a while: estimate the CORE metric (all ranks participate)
     # use the original uncompiled model because the inputs keep changing shape
@@ -425,6 +431,7 @@ while True:
             "centered_results": results["centered_results"],
         })
         model.train()
+        ran_aux_block = True
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
@@ -446,6 +453,7 @@ while True:
                 sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
             print0(tokenizer.decode(sample[0]))
         model.train()
+        ran_aux_block = True
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
@@ -471,6 +479,7 @@ while True:
             },
             rank=ddp_rank,
         )
+        ran_aux_block = True
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
     if last_step:
@@ -479,7 +488,8 @@ while True:
     # -------------------------------------------------------------------------
     # single training step
     # evaluate the gradient
-    synchronize()
+    if ran_aux_block:
+        synchronize()
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
         loss = model(x, y)
@@ -504,8 +514,7 @@ while True:
     else:
         optimizer.step()
     model.zero_grad(set_to_none=True)
-    train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
-    synchronize()
+    train_loss_f = train_loss.item() # .item() synchronizes the CUDA stream after optimizer.step()
     t1 = time.time()
     dt = t1 - t0
     # -------------------------------------------------------------------------
