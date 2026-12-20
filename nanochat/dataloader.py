@@ -111,11 +111,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
     # This gives us contiguous views and a single HtoD transfer
-    use_cuda = getattr(device, "type", str(device)) == "cuda"
+    use_cuda = str(getattr(device, "type", device)).startswith("cuda")
     row_np = np.empty((B, row_capacity), dtype=np.int64)
     stage_np = np.empty(2 * B * T, dtype=np.int64)
     in_np = stage_np[:B * T].reshape(B, T)
     tgt_np = stage_np[B * T:].reshape(B, T)
+    stage_tensor = fire.from_numpy(stage_np)
     cpu_buffer = fire.empty(2 * B * T, dtype=fire.long) # staging area (CPU)
     if use_cuda:
         cpu_buffer = cpu_buffer.pin_memory()
@@ -157,7 +158,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         # Copy to pinned CPU buffer, then single HtoD transfer
         in_np[:] = row_np[:, :-1]
         tgt_np[:] = row_np[:, 1:]
-        cpu_buffer.copy_(fire.from_numpy(stage_np))
+        cpu_buffer.copy_(stage_tensor)
 
         state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
 
