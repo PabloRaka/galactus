@@ -1640,13 +1640,29 @@ def test_fp8_module_filter_and_native_fp8_quantize(monkeypatch):
         fp8_mm_out_dtypes.append(kwargs.get("out_dtype"))
         return orig_scaled_mm(a, b, *args, **kwargs)
 
+    big_in = fire.full((2, 16, 16), 300.0, dtype=fire.float16)
     with monkeypatch.context() as mp:
         mp.setattr(fp8_mod, "COMPUTE_DTYPE", fire.float16)
+        mp.delattr(F, "fp8_linear", raising=False)
         mp.setattr(fire, "_scaled_mm", spy_mm_fp32)
-        big_in = fire.full((2, 16, 16), 300.0, dtype=fire.float16)
         big_out = fp8_fp32(big_in)
     assert fp8_mm_out_dtypes == [fire.float32]
     assert big_out.dtype == fire.float32 and fire.isfinite(big_out).all()
+
+    if hasattr(F, "fp8_linear"):
+        orig_fp8_linear = F.fp8_linear
+        fp8_lin_out_dtypes = []
+
+        def spy_fp8_linear_fp32(*args, **kwargs):
+            fp8_lin_out_dtypes.append(kwargs.get("out_dtype"))
+            return orig_fp8_linear(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(fp8_mod, "COMPUTE_DTYPE", fire.float16)
+            mp.setattr(F, "fp8_linear", spy_fp8_linear_fp32)
+            big_out_nat = fp8_fp32(big_in)
+        assert fp8_lin_out_dtypes == [fire.float32]
+        assert big_out_nat.dtype == fire.float32 and fire.isfinite(big_out_nat).all()
 
     # 5. Extract and test disable_fp8(model): normal exit, body exception, and mid-swap failure restore.
     from contextlib import contextmanager
@@ -1703,3 +1719,431 @@ def test_fp8_module_filter_and_native_fp8_quantize(monkeypatch):
     for block, saved_tuple in zip(model.transformer.h, orig_fp8):
         cur = (block.attn.c_q, block.attn.c_k, block.attn.c_v, block.attn.c_proj, block.mlp.c_fc, block.mlp.c_proj)
         assert all(a is b for a, b in zip(cur, saved_tuple))
+
+
+def test_gpt_fp8_native_linear_and_qkv_no_python_trampoline(monkeypatch):
+    """Verify Float8Linear GPT dispatches to native F.fp8_linear and F.fp8_qkv_linear without _Float8Matmul."""
+    from contextlib import contextmanager
+    import fire.nn as nn
+    import fire.nn.functional as F
+    import nanochat.engine as engine_mod
+    import nanochat.fp8 as fp8_mod
+    import nanochat.gpt as gpt_mod
+    from nanochat.engine import Engine
+    from nanochat.fp8 import Float8Linear, Float8LinearConfig, _Float8Matmul, convert_to_float8_training
+    from nanochat.gpt import GPT, Linear
+
+    assert hasattr(F, "fp8_linear"), "Expected native F.fp8_linear in fire.nn.functional"
+    assert hasattr(F, "fp8_qkv_linear"), "Expected native F.fp8_qkv_linear in fire.nn.functional"
+
+    base_train_path = REPO_ROOT / "scripts" / "base_train.py"
+    base_train_src = base_train_path.read_text(encoding="utf-8")
+    tree = ast.parse(base_train_src, filename=str(base_train_path))
+    disable_node = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "disable_fp8"
+    )
+    dis_ns = {"contextmanager": contextmanager, "Linear": Linear}
+    exec(compile(ast.Module(body=[disable_node], type_ignores=[]), str(base_train_path), "exec"), dis_ns)
+    disable_fp8 = dis_ns["disable_fp8"]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gpt_mod, "COMPUTE_DTYPE", fire.bfloat16)
+        mp.setattr(fp8_mod, "COMPUTE_DTYPE", fire.bfloat16)
+        mp.setattr(engine_mod, "COMPUTE_DTYPE", fire.bfloat16)
+
+        fire.manual_seed(42)
+        cfg = _tiny_gpt_config()
+        model = GPT(cfg, device="cpu")
+        model.init_weights()
+
+        pre_sd_keys = set(model.state_dict().keys())
+        pre_matmul_params = model.num_matmul_params()
+
+        def tiny_fp8_filter(mod, fqn):
+            if not isinstance(mod, nn.Linear):
+                return False
+            if fqn in ("lm_head", "smear_gate") or fqn.endswith(".ve_gate"):
+                return False
+            if mod.in_features % 16 != 0 or mod.out_features % 16 != 0:
+                return False
+            if min(mod.in_features, mod.out_features) < cfg.n_embd:
+                return False
+            return True
+
+        convert_to_float8_training(
+            model,
+            config=Float8LinearConfig.from_recipe_name("tensorwise"),
+            module_filter_fn=tiny_fp8_filter,
+        )
+
+        assert type(model.lm_head) is Linear
+        assert type(model.smear_gate) is Linear
+        for block in model.transformer.h:
+            assert isinstance(block.attn.c_q, Float8Linear)
+            assert isinstance(block.attn.c_k, Float8Linear)
+            assert isinstance(block.attn.c_v, Float8Linear)
+            assert isinstance(block.attn.c_proj, Float8Linear)
+            assert isinstance(block.mlp.c_fc, Float8Linear)
+            assert isinstance(block.mlp.c_proj, Float8Linear)
+            if block.attn.ve_gate is not None:
+                assert type(block.attn.ve_gate) is Linear
+
+        assert set(model.state_dict().keys()) == pre_sd_keys
+        assert model.num_matmul_params() == pre_matmul_params
+
+        orig_fp8_linear = F.fp8_linear
+        orig_fp8_qkv_linear = F.fp8_qkv_linear
+        fp8_linear_calls = []
+        fp8_qkv_calls = []
+
+        def spy_fp8_linear(x, weight, bias=None, *, out_dtype=None):
+            fp8_linear_calls.append((tuple(x.shape), x.dtype, tuple(weight.shape), weight.dtype, out_dtype))
+            return orig_fp8_linear(x, weight, bias, out_dtype=out_dtype)
+
+        def spy_fp8_qkv_linear(x, w_q, w_k, w_v, bias_q=None, bias_k=None, bias_v=None):
+            fp8_qkv_calls.append((tuple(x.shape), x.dtype, tuple(w_q.shape), tuple(w_k.shape), tuple(w_v.shape)))
+            return orig_fp8_qkv_linear(x, w_q, w_k, w_v, bias_q, bias_k, bias_v)
+
+        def forbid_python_trampoline(cls, *args, **kwargs):
+            raise AssertionError(
+                "Python _Float8Matmul trampoline must not be called when F.fp8_linear/F.fp8_qkv_linear exist"
+            )
+
+        mp.setattr(_Float8Matmul, "apply", classmethod(forbid_python_trampoline))
+        mp.setattr(F, "fp8_linear", spy_fp8_linear)
+        mp.setattr(F, "fp8_qkv_linear", spy_fp8_qkv_linear)
+
+        idx, targets = _sample_tokens(cfg.vocab_size, batch_size=2, seq_len=16, seed=71)
+        loss = model(idx, targets)
+        assert fire.isfinite(loss).all() and float(loss.item()) > 0.0
+        loss.backward()
+
+        assert len(fp8_qkv_calls) == cfg.n_layer
+        assert len(fp8_linear_calls) == 3 * cfg.n_layer
+        for x_sh, x_dt, wq_sh, wk_sh, wv_sh in fp8_qkv_calls:
+            assert x_sh == (2, 16, cfg.n_embd) and x_dt == fire.bfloat16
+            assert wq_sh == wk_sh == wv_sh == (cfg.n_embd, cfg.n_embd)
+        expected_w_shapes = [(cfg.n_embd, cfg.n_embd), (4 * cfg.n_embd, cfg.n_embd), (cfg.n_embd, 4 * cfg.n_embd)] * cfg.n_layer
+        assert [c[2] for c in fp8_linear_calls] == expected_w_shapes
+        assert all(c[1] == fire.bfloat16 and c[3] == fire.float32 and c[4] is None for c in fp8_linear_calls)
+
+        for name, param in model.named_parameters():
+            assert param.grad is not None, f"Missing gradient for {name}"
+            assert fire.isfinite(param.grad).all(), f"Non-finite gradient for {name}"
+            assert param.grad.dtype == param.dtype, f"Grad dtype mismatch for {name}: {param.grad.dtype} != {param.dtype}"
+
+        assert model.lm_head.weight.grad.dtype == fire.float32
+        assert model.smear_gate.weight.grad.dtype == fire.float32
+        assert model.resid_lambdas.grad.dtype == fire.float32
+        assert model.x0_lambdas.grad.dtype == fire.float32
+        for block in model.transformer.h:
+            assert block.attn.c_q.weight.grad.dtype == fire.float32
+            assert block.attn.c_k.weight.grad.dtype == fire.float32
+            assert block.attn.c_v.weight.grad.dtype == fire.float32
+            assert block.attn.c_proj.weight.grad.dtype == fire.float32
+            assert block.mlp.c_fc.weight.grad.dtype == fire.float32
+            assert block.mlp.c_proj.weight.grad.dtype == fire.float32
+            if block.attn.ve_gate is not None:
+                assert block.attn.ve_gate.weight.grad.dtype == fire.float32
+
+        # Swapping Float8Linear -> Linear via disable_fp8 supports KVCache Engine.generate_batch and restores cleanly.
+        orig_fp8_mods = [
+            (block.attn.c_q, block.attn.c_k, block.attn.c_v, block.attn.c_proj, block.mlp.c_fc, block.mlp.c_proj)
+            for block in model.transformer.h
+        ]
+        model.eval()
+        fp8_linear_calls.clear()
+        fp8_qkv_calls.clear()
+        tokenizer = _MinimalTokenizer()
+        prompt = [tokenizer.get_bos_token_id(), 1, 2, 3, 4]
+        with disable_fp8(model):
+            for block, saved_tuple in zip(model.transformer.h, orig_fp8_mods):
+                cur = (block.attn.c_q, block.attn.c_k, block.attn.c_v, block.attn.c_proj, block.mlp.c_fc, block.mlp.c_proj)
+                for mod_now, mod_orig in zip(cur, saved_tuple):
+                    assert type(mod_now) is Linear and mod_now.weight is mod_orig.weight
+            engine = Engine(model, tokenizer)
+            results, masks = engine.generate_batch(
+                prompt,
+                num_samples=2,
+                max_tokens=4,
+                temperature=0.0,
+                seed=7,
+            )
+        assert fp8_linear_calls == [] and fp8_qkv_calls == []
+        assert len(results) == 2 and len(masks) == 2
+        assert results[0] == results[1]
+        for seq, mask in zip(results, masks):
+            assert seq[:len(prompt)] == prompt
+            assert len(prompt) <= len(seq) <= len(prompt) + 4
+            assert len(mask) == len(seq)
+            assert all(isinstance(tok, int) and 0 <= tok < cfg.vocab_size for tok in seq)
+
+        for block, saved_tuple in zip(model.transformer.h, orig_fp8_mods):
+            cur = (block.attn.c_q, block.attn.c_k, block.attn.c_v, block.attn.c_proj, block.mlp.c_fc, block.mlp.c_proj)
+            assert all(a is b for a, b in zip(cur, saved_tuple))
+        assert set(model.state_dict().keys()) == pre_sd_keys
+        assert model.num_matmul_params() == pre_matmul_params
+
+
+def test_gpt_fp8_gqa_partial_filter_kvcache_and_fire_float8_params(monkeypatch):
+    """Verify FP8 GQA QKV dispatch, partial QKV filter bypass, active FP8 KVCache generation, and fire.Float8Linear param counting."""
+    import fire.nn as nn
+    import fire.nn.functional as F
+    import nanochat.engine as engine_mod
+    import nanochat.fp8 as fp8_mod
+    import nanochat.gpt as gpt_mod
+    from nanochat.engine import Engine, KVCache
+    from nanochat.fp8 import Float8Linear, Float8LinearConfig, _Float8Matmul, convert_to_float8_training
+    from nanochat.gpt import GPT, GPTConfig, Linear
+
+    assert hasattr(F, "fp8_linear"), "Expected native F.fp8_linear in fire.nn.functional"
+    assert hasattr(F, "fp8_qkv_linear"), "Expected native F.fp8_qkv_linear in fire.nn.functional"
+
+    cfg_gqa = GPTConfig(
+        sequence_len=32,
+        vocab_size=64,
+        n_layer=2,
+        n_head=4,
+        n_kv_head=2,
+        n_embd=64,
+        window_pattern="SL",
+    )
+    head_dim = cfg_gqa.n_embd // cfg_gqa.n_head
+    kv_dim = cfg_gqa.n_kv_head * head_dim
+
+    def gqa_all_fp8_filter(mod, fqn):
+        if not isinstance(mod, nn.Linear):
+            return False
+        if fqn in ("lm_head", "smear_gate") or fqn.endswith(".ve_gate"):
+            return False
+        return mod.in_features % 16 == 0 and mod.out_features % 16 == 0
+
+    def gqa_partial_fp8_filter(mod, fqn):
+        if not gqa_all_fp8_filter(mod, fqn):
+            return False
+        return min(mod.in_features, mod.out_features) >= cfg_gqa.n_embd
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gpt_mod, "COMPUTE_DTYPE", fire.bfloat16)
+        mp.setattr(fp8_mod, "COMPUTE_DTYPE", fire.bfloat16)
+        mp.setattr(engine_mod, "COMPUTE_DTYPE", fire.bfloat16)
+
+        orig_fp8_linear = F.fp8_linear
+        orig_fp8_qkv_linear = F.fp8_qkv_linear
+        fp8_linear_calls = []
+        fp8_qkv_calls = []
+
+        def spy_fp8_linear(x, weight, bias=None, *, out_dtype=None):
+            out = orig_fp8_linear(x, weight, bias, out_dtype=out_dtype)
+            fp8_linear_calls.append(
+                (tuple(x.shape), x.dtype, tuple(weight.shape), weight.dtype, tuple(out.shape), out_dtype)
+            )
+            return out
+
+        def spy_fp8_qkv_linear(x, w_q, w_k, w_v, bias_q=None, bias_k=None, bias_v=None):
+            q, k, v = orig_fp8_qkv_linear(x, w_q, w_k, w_v, bias_q, bias_k, bias_v)
+            fp8_qkv_calls.append(
+                (
+                    tuple(x.shape),
+                    x.dtype,
+                    tuple(w_q.shape),
+                    tuple(w_k.shape),
+                    tuple(w_v.shape),
+                    tuple(q.shape),
+                    tuple(k.shape),
+                    tuple(v.shape),
+                )
+            )
+            return q, k, v
+
+        def forbid_python_trampoline(cls, *args, **kwargs):
+            raise AssertionError(
+                "Python _Float8Matmul trampoline must not be called when F.fp8_linear/F.fp8_qkv_linear exist"
+            )
+
+        mp.setattr(_Float8Matmul, "apply", classmethod(forbid_python_trampoline))
+        mp.setattr(F, "fp8_linear", spy_fp8_linear)
+        mp.setattr(F, "fp8_qkv_linear", spy_fp8_qkv_linear)
+
+        idx, targets = _sample_tokens(cfg_gqa.vocab_size, batch_size=2, seq_len=16, seed=83)
+
+        # (a) Full GQA FP8 conversion dispatches F.fp8_qkv_linear with exact GQA shapes and finite grads.
+        fire.manual_seed(42)
+        model_gqa = GPT(cfg_gqa, device="cpu")
+        model_gqa.init_weights()
+        pre_gqa_matmul_params = model_gqa.num_matmul_params()
+        convert_to_float8_training(
+            model_gqa,
+            config=Float8LinearConfig.from_recipe_name("tensorwise"),
+            module_filter_fn=gqa_all_fp8_filter,
+        )
+        assert model_gqa.num_matmul_params() == pre_gqa_matmul_params
+        for block in model_gqa.transformer.h:
+            assert isinstance(block.attn.c_q, Float8Linear)
+            assert isinstance(block.attn.c_k, Float8Linear)
+            assert isinstance(block.attn.c_v, Float8Linear)
+            assert isinstance(block.attn.c_proj, Float8Linear)
+            assert isinstance(block.mlp.c_fc, Float8Linear)
+            assert isinstance(block.mlp.c_proj, Float8Linear)
+
+        loss_gqa = model_gqa(idx, targets)
+        assert fire.isfinite(loss_gqa).all() and float(loss_gqa.item()) > 0.0
+        loss_gqa.backward()
+
+        assert len(fp8_qkv_calls) == cfg_gqa.n_layer
+        assert len(fp8_linear_calls) == 3 * cfg_gqa.n_layer
+        for x_sh, x_dt, wq_sh, wk_sh, wv_sh, q_sh, k_sh, v_sh in fp8_qkv_calls:
+            assert x_sh == (2, 16, cfg_gqa.n_embd) and x_dt == fire.bfloat16
+            assert wq_sh == (cfg_gqa.n_embd, cfg_gqa.n_embd)
+            assert wk_sh == (kv_dim, cfg_gqa.n_embd)
+            assert wv_sh == (kv_dim, cfg_gqa.n_embd)
+            assert q_sh == (2, 16, cfg_gqa.n_embd)
+            assert k_sh == (2, 16, kv_dim)
+            assert v_sh == (2, 16, kv_dim)
+        expected_gqa_linear_w = [
+            (cfg_gqa.n_embd, cfg_gqa.n_embd),
+            (4 * cfg_gqa.n_embd, cfg_gqa.n_embd),
+            (cfg_gqa.n_embd, 4 * cfg_gqa.n_embd),
+        ] * cfg_gqa.n_layer
+        assert [c[2] for c in fp8_linear_calls] == expected_gqa_linear_w
+        for name, param in model_gqa.named_parameters():
+            assert param.grad is not None, f"Missing GQA gradient for {name}"
+            assert tuple(param.grad.shape) == tuple(param.shape), f"GQA grad shape mismatch for {name}"
+            assert fire.isfinite(param.grad).all(), f"Non-finite GQA gradient for {name}"
+            assert param.grad.dtype == param.dtype, f"GQA grad dtype mismatch for {name}"
+        for block in model_gqa.transformer.h:
+            assert tuple(block.attn.c_q.weight.grad.shape) == (cfg_gqa.n_embd, cfg_gqa.n_embd)
+            assert tuple(block.attn.c_k.weight.grad.shape) == (kv_dim, cfg_gqa.n_embd)
+            assert tuple(block.attn.c_v.weight.grad.shape) == (kv_dim, cfg_gqa.n_embd)
+
+        # (c) Engine.generate_batch with KVCache runs deterministically with Float8Linear active.
+        model_gqa.eval()
+        fp8_linear_calls.clear()
+        fp8_qkv_calls.clear()
+        tokenizer = _MinimalTokenizer()
+        prompt = [tokenizer.get_bos_token_id(), 1, 2, 3, 4]
+        engine = Engine(model_gqa, tokenizer)
+        results_a, masks_a = engine.generate_batch(
+            prompt,
+            num_samples=2,
+            max_tokens=4,
+            temperature=0.0,
+            seed=7,
+        )
+        run1_qkv_calls = list(fp8_qkv_calls)
+        run1_linear_calls = list(fp8_linear_calls)
+        assert len(run1_qkv_calls) >= cfg_gqa.n_layer
+        assert len(run1_linear_calls) >= 3 * cfg_gqa.n_layer
+        assert run1_qkv_calls[0][0] == (1, len(prompt), cfg_gqa.n_embd)
+
+        fp8_linear_calls.clear()
+        fp8_qkv_calls.clear()
+        results_b, masks_b = engine.generate_batch(
+            prompt,
+            num_samples=2,
+            max_tokens=4,
+            temperature=0.0,
+            seed=7,
+        )
+        assert results_a == results_b
+        assert masks_a == masks_b
+        assert len(results_a) == 2 and len(masks_a) == 2
+        assert results_a[0] == results_a[1]
+        assert fp8_qkv_calls == run1_qkv_calls
+        assert fp8_linear_calls == run1_linear_calls
+        for seq, mask in zip(results_a, masks_a):
+            assert seq[:len(prompt)] == prompt
+            assert len(prompt) <= len(seq) <= len(prompt) + 4
+            assert len(mask) == len(seq)
+            assert all(isinstance(tok, int) and 0 <= tok < cfg_gqa.vocab_size for tok in seq)
+
+        # Explicit KVCache prefill (T > 1) and decode (T = 1) with Float8Linear active.
+        fp8_linear_calls.clear()
+        fp8_qkv_calls.clear()
+        with fire.inference_mode():
+            kv = KVCache(
+                2,
+                cfg_gqa.n_kv_head,
+                cfg_gqa.sequence_len,
+                head_dim,
+                cfg_gqa.n_layer,
+                device="cpu",
+                dtype=fire.bfloat16,
+            )
+            logits_pre = model_gqa(idx[:, :5], kv_cache=kv)
+            logits_dec = model_gqa(idx[:, 5:6], kv_cache=kv)
+        assert kv.get_pos() == 6
+        assert tuple(logits_pre.shape) == (2, 5, cfg_gqa.vocab_size) and fire.isfinite(logits_pre).all()
+        assert tuple(logits_dec.shape) == (2, 1, cfg_gqa.vocab_size) and fire.isfinite(logits_dec).all()
+        assert [c[0] for c in fp8_qkv_calls] == (
+            [(2, 5, cfg_gqa.n_embd)] * cfg_gqa.n_layer + [(2, 1, cfg_gqa.n_embd)] * cfg_gqa.n_layer
+        )
+        assert len(fp8_linear_calls) == 2 * 3 * cfg_gqa.n_layer
+
+        # (b) Partial GQA filter (c_q -> Float8Linear, c_k/c_v -> Linear) bypasses F.fp8_qkv_linear cleanly.
+        fp8_linear_calls.clear()
+        fp8_qkv_calls.clear()
+        fire.manual_seed(43)
+        model_partial = GPT(cfg_gqa, device="cpu")
+        model_partial.init_weights()
+        convert_to_float8_training(
+            model_partial,
+            config=Float8LinearConfig.from_recipe_name("tensorwise"),
+            module_filter_fn=gqa_partial_fp8_filter,
+        )
+        for block in model_partial.transformer.h:
+            assert isinstance(block.attn.c_q, Float8Linear)
+            assert type(block.attn.c_k) is Linear
+            assert type(block.attn.c_v) is Linear
+            assert isinstance(block.attn.c_proj, Float8Linear)
+            assert isinstance(block.mlp.c_fc, Float8Linear)
+            assert isinstance(block.mlp.c_proj, Float8Linear)
+
+        loss_partial = model_partial(idx, targets)
+        assert fire.isfinite(loss_partial).all() and float(loss_partial.item()) > 0.0
+        loss_partial.backward()
+
+        assert fp8_qkv_calls == [], "Partial GQA FP8 filter must bypass F.fp8_qkv_linear"
+        assert len(fp8_linear_calls) == 4 * cfg_gqa.n_layer
+        expected_partial_linear_w = [
+            (cfg_gqa.n_embd, cfg_gqa.n_embd),
+            (cfg_gqa.n_embd, cfg_gqa.n_embd),
+            (4 * cfg_gqa.n_embd, cfg_gqa.n_embd),
+            (cfg_gqa.n_embd, 4 * cfg_gqa.n_embd),
+        ] * cfg_gqa.n_layer
+        assert [c[2] for c in fp8_linear_calls] == expected_partial_linear_w
+        for name, param in model_partial.named_parameters():
+            assert param.grad is not None, f"Missing partial-GQA gradient for {name}"
+            assert tuple(param.grad.shape) == tuple(param.shape), f"Partial-GQA grad shape mismatch for {name}"
+            assert fire.isfinite(param.grad).all(), f"Non-finite partial-GQA gradient for {name}"
+            assert param.grad.dtype == param.dtype, f"Partial-GQA grad dtype mismatch for {name}"
+
+        # (d) Converting GPT with fire.convert_to_float8_training (fire.Float8Linear) preserves GPT.num_matmul_params().
+        fire.manual_seed(44)
+        model_fire_fp8 = GPT(cfg_gqa, device="cpu")
+        model_fire_fp8.init_weights()
+        pre_fire_matmul_params = model_fire_fp8.num_matmul_params()
+        pre_fire_flops = model_fire_fp8.estimate_flops()
+        pre_fire_sd_keys = set(model_fire_fp8.state_dict().keys())
+
+        fire.convert_to_float8_training(
+            model_fire_fp8,
+            config=fire.Float8LinearConfig.from_recipe_name("tensorwise"),
+            module_filter_fn=gqa_all_fp8_filter,
+        )
+        assert type(model_fire_fp8.lm_head) is Linear
+        assert type(model_fire_fp8.smear_gate) is Linear
+        for block in model_fire_fp8.transformer.h:
+            for mod in (
+                block.attn.c_q,
+                block.attn.c_k,
+                block.attn.c_v,
+                block.attn.c_proj,
+                block.mlp.c_fc,
+                block.mlp.c_proj,
+            ):
+                assert isinstance(mod, fire.Float8Linear)
+                assert not isinstance(mod, nn.Linear)
+        assert model_fire_fp8.num_matmul_params() == pre_fire_matmul_params
+        assert model_fire_fp8.estimate_flops() == pre_fire_flops
+        assert set(model_fire_fp8.state_dict().keys()) == pre_fire_sd_keys

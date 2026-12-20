@@ -118,6 +118,23 @@ class CausalSelfAttention(nn.Module):
             q = q.view(B, T, self.n_head, self.head_dim)
             k = k.view(B, T, self.n_kv_head, self.head_dim)
             v = v.view(B, T, self.n_kv_head, self.head_dim)
+        elif (
+            hasattr(F, "fp8_qkv_linear")
+            and type(self.c_q).__name__ == "Float8Linear"
+            and type(self.c_k).__name__ == "Float8Linear"
+            and type(self.c_v).__name__ == "Float8Linear"
+            and self.c_q.bias is None
+            and self.c_k.bias is None
+            and self.c_v.bias is None
+            and not getattr(self.c_q, "fp32_out", False)
+            and not getattr(self.c_k, "fp32_out", False)
+            and not getattr(self.c_v, "fp32_out", False)
+        ):
+            x_qkv = x if x.dtype == COMPUTE_DTYPE else x.to(COMPUTE_DTYPE)
+            q, k, v = F.fp8_qkv_linear(x_qkv, self.c_q.weight, self.c_k.weight, self.c_v.weight)
+            q = q.view(B, T, self.n_head, self.head_dim)
+            k = k.view(B, T, self.n_kv_head, self.head_dim)
+            v = v.view(B, T, self.n_kv_head, self.head_dim)
         else:
             q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
             k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
@@ -465,7 +482,7 @@ class GPT(nn.Module):
         matmul in this model goes through the Linear class, while non-matmul params
         (embeddings = lookups, per-layer scalars) are nn.Embedding or raw Parameters.
         """
-        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
+        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear) or type(m).__name__ == "Float8Linear")
         return matmul_params
 
     def estimate_decode_flops(self, context_len):

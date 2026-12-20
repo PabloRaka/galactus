@@ -172,7 +172,7 @@ class Float8Linear(nn.Linear):
     """Drop-in nn.Linear replacement that does FP8 compute.
 
     Weights and biases remain in their original precision (e.g. fp32/bf16).
-    Only the matmul is performed in FP8 via the _Float8Matmul autograd function.
+    Only the matmul is performed in FP8 via native F.fp8_linear (or _Float8Matmul fallback).
     """
 
     def __init__(self, in_features, out_features, bias=True, fp32_out=False, **kwargs):
@@ -182,13 +182,14 @@ class Float8Linear(nn.Linear):
         self.fp32_out = bool(fp32_out)
 
     def forward(self, input):
-        # Cast input to COMPUTE_DTYPE (typically bf16) since _scaled_mm expects
-        # reduced precision input, and we no longer rely on autocast to do this.
-        input = input.to(COMPUTE_DTYPE)
-        # _scaled_mm only works on 2D tensors, so flatten batch dimensions
-        orig_shape = input.shape
-        input_2d = input.reshape(-1, orig_shape[-1])
-        out_dtype = fire.float32 if (self.fp32_out and input_2d.dtype == fire.float16) else input_2d.dtype
+        # Cast input to COMPUTE_DTYPE (typically bf16) without a redundant cast when dtypes match.
+        x = input if input.dtype == COMPUTE_DTYPE else input.to(COMPUTE_DTYPE)
+        out_dtype = fire.float32 if (self.fp32_out and x.dtype == fire.float16) else None
+        if hasattr(F, "fp8_linear"):
+            return F.fp8_linear(x, self.weight, self.bias, out_dtype=out_dtype)
+        # Fallback: _scaled_mm only works on 2D tensors, so flatten batch dimensions
+        orig_shape = x.shape
+        input_2d = x.reshape(-1, orig_shape[-1])
         output = _Float8Matmul.apply(input_2d, self.weight, out_dtype=out_dtype)
         output = output.reshape(*orig_shape[:-1], output.shape[-1])
         if self.bias is not None:
