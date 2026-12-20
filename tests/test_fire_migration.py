@@ -860,3 +860,309 @@ def test_gpt_bf16_fused_block_forward_and_backward(monkeypatch):
         assert block.attn.c_q.weight.grad.dtype == fire.float32
         assert block.mlp.c_fc.weight.grad.dtype == fire.float32
         assert block.mlp.c_proj.weight.grad.dtype == fire.float32
+
+
+def test_dataloader_numpy_staging_matches_reference(monkeypatch):
+    """Verify NumPy batch staging in BOS-bestfit dataloader is bit-identical to reference packing."""
+    import nanochat.dataloader as dl_mod
+
+    bos_id = 999
+    B, T = 3, 12
+    row_capacity = T + 1
+    buffer_size = 6
+    num_batches = 4
+
+    # Deterministic synthetic document lengths exercising whole fits, exact fits, and shortest-doc cropping.
+    doc_lengths = [
+        4, 9, 15, 7, 5, 11, 3, 14,
+        8, 6, 13, 2, 10, 16, 4, 12,
+        7, 7, 18, 5, 9, 3, 11, 6,
+        14, 8, 4, 10, 5, 15, 6, 9,
+    ]
+    synthetic_batches = []
+    doc_id = 0
+    for batch_idx in range(0, len(doc_lengths), 4):
+        chunk = [f"doc_{doc_id + k}" for k in range(len(doc_lengths[batch_idx:batch_idx + 4]))]
+        pq_idx = batch_idx // 16
+        rg_idx = (batch_idx // 4) % 4
+        synthetic_batches.append((chunk, (pq_idx, rg_idx, 1)))
+        doc_id += len(chunk)
+
+    doc_tokens_by_name = {}
+    for idx, length in enumerate(doc_lengths):
+        body_len = length - 1  # prepend=bos_id adds 1 token
+        doc_tokens_by_name[f"doc_{idx}"] = [100 + idx * 20 + j for j in range(body_len)]
+
+    class _MockTokenizer:
+        def get_bos_token_id(self):
+            return bos_id
+
+        def encode(self, doc_batch, prepend=None, num_threads=1):
+            out = []
+            for name in doc_batch:
+                toks = list(doc_tokens_by_name[name])
+                if prepend is not None:
+                    toks = [prepend] + toks
+                out.append(toks)
+            return out
+
+    def _fake_document_batches(split, resume_state_dict, tokenizer_batch_size):
+        epoch = 1
+        while True:
+            for chunk, (pq_idx, rg_idx, _) in synthetic_batches:
+                yield list(chunk), (pq_idx, rg_idx, epoch)
+            epoch += 1
+
+    # Pure-Python reference implementation of BOS-bestfit packing.
+    def _reference_pack(n_batches):
+        tok = _MockTokenizer()
+        stream = _fake_document_batches("train", None, 4)
+        buf = []
+        pq_idx, rg_idx, epoch = 0, 0, 1
+        whole_fits = 0
+        crops = 0
+        yielded = []
+        for _ in range(n_batches):
+            rows = []
+            for _row_idx in range(B):
+                row = []
+                while len(row) < row_capacity:
+                    while len(buf) < buffer_size:
+                        batch_texts, (pq_idx, rg_idx, epoch) = next(stream)
+                        buf.extend(tok.encode(batch_texts, prepend=bos_id, num_threads=1))
+                    remaining = row_capacity - len(row)
+                    best_idx, best_len = -1, 0
+                    for i, doc in enumerate(buf):
+                        dlen = len(doc)
+                        if dlen <= remaining and dlen > best_len:
+                            best_idx, best_len = i, dlen
+                    if best_idx >= 0:
+                        row.extend(buf.pop(best_idx))
+                        whole_fits += 1
+                    else:
+                        shortest_idx = min(range(len(buf)), key=lambda i: len(buf[i]))
+                        row.extend(buf.pop(shortest_idx)[:remaining])
+                        crops += 1
+                assert len(row) == row_capacity
+                rows.append(row)
+            ref_in = fire.tensor([r[:-1] for r in rows], dtype=fire.long)
+            ref_tgt = fire.tensor([r[1:] for r in rows], dtype=fire.long)
+            ref_state = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
+            yielded.append((ref_in, ref_tgt, ref_state))
+        return yielded, whole_fits, crops
+
+    ref_batches, whole_fits, crops = _reference_pack(num_batches)
+    assert whole_fits > 0 and crops > 0, "Test corpus must exercise both best-fit and crop paths"
+
+    monkeypatch.setattr(dl_mod, "_document_batches", _fake_document_batches)
+    loader = dl_mod.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        _MockTokenizer(),
+        B=B,
+        T=T,
+        split="train",
+        tokenizer_threads=1,
+        tokenizer_batch_size=4,
+        device="cpu",
+        buffer_size=buffer_size,
+    )
+
+    for step, (ref_in, ref_tgt, ref_state) in enumerate(ref_batches):
+        inputs, targets, state_dict = next(loader)
+        assert inputs.dtype == fire.long and targets.dtype == fire.long
+        assert tuple(inputs.shape) == (B, T) and tuple(targets.shape) == (B, T)
+        assert fire.equal(inputs, ref_in), f"Batch {step} inputs mismatch"
+        assert fire.equal(targets, ref_tgt), f"Batch {step} targets mismatch"
+        assert state_dict == ref_state, f"Batch {step} state_dict mismatch: {state_dict} != {ref_state}"
+        assert all(int(inputs[r, 0].item()) == bos_id for r in range(B))
+        assert fire.equal(inputs[:, 1:], targets[:, :-1])
+
+
+def test_attention_bhtd_prerope_and_sigmoid_gated_add_parity(monkeypatch):
+    """Verify BHTD pre-RoPE SDPA + sigmoid_gated_add matches unfused BTHD reference in forward, backward, and KV-cache."""
+    import fire.nn.functional as F
+    import nanochat.flash_attention as fa_mod
+    from nanochat.engine import KVCache
+    from nanochat.flash_attention import flash_attn
+    from nanochat.gpt import CausalSelfAttention, GPTConfig
+
+    def _fallback_rope_rms_norm(x, cos, sin, weight=None, eps=1e-6, *, scale=1.0, conj=False):
+        half = x.shape[3] // 2
+        x1, x2 = x[..., :half], x[..., half:]
+        if conj:
+            r1, r2 = x1 * cos + x2 * sin, x2 * cos - x1 * sin
+        else:
+            r1, r2 = x1 * cos - x2 * sin, x1 * sin + x2 * cos
+        rot = fire.cat([r1, r2], dim=3)
+        normed = F.rms_norm(rot, (rot.size(-1),), weight, eps)
+        return normed if scale == 1.0 else normed * scale
+
+    def _fallback_sigmoid_gated_add(v, ve, gate_logits, scale=3.0):
+        return v + (scale * fire.sigmoid(gate_logits)).unsqueeze(-1) * ve
+
+    base_rope = getattr(F, "rope_rms_norm", _fallback_rope_rms_norm)
+    base_sga = getattr(F, "sigmoid_gated_add", _fallback_sigmoid_gated_add)
+    orig_bhtd = flash_attn.flash_attn_bhtd
+    orig_func = flash_attn.flash_attn_func
+
+    B, T, C = 2, 12, 32
+    for n_head, n_kv_head, window_size in ((4, 4, (T, 0)), (4, 2, (5, 0))):
+        head_dim = C // n_head
+        cfg = GPTConfig(
+            sequence_len=16,
+            vocab_size=64,
+            n_layer=2,
+            n_head=n_head,
+            n_kv_head=n_kv_head,
+            n_embd=C,
+            window_pattern="SL",
+        )
+
+        # layer_idx=1 on n_layer=2 enables value embeddings (ve_gate) and kv_cache.advance(T).
+        fire.manual_seed(100 + n_kv_head * 7)
+        attn_fused = CausalSelfAttention(cfg, layer_idx=1, device="cpu")
+        attn_ref = CausalSelfAttention(cfg, layer_idx=1, device="cpu")
+        with fire.no_grad():
+            for p_f, p_r in zip(attn_fused.parameters(), attn_ref.parameters()):
+                p_r.copy_(p_f)
+
+        gen = fire.Generator().manual_seed(200 + n_kv_head * 11)
+        x_base = fire.randn((B, T, C), generator=gen, dtype=fire.float32) * 0.5
+        ve_base = fire.randn((B, T, n_kv_head * head_dim), generator=gen, dtype=fire.float32) * 0.5
+        angles = fire.randn((1, T, 1, head_dim // 2), generator=gen, dtype=fire.float32)
+        cos, sin = angles.cos(), angles.sin()
+        dy = fire.randn((B, T, C), generator=gen, dtype=fire.float32)
+
+        x_fused = x_base.clone().requires_grad_(True)
+        ve_fused = ve_base.clone().requires_grad_(True)
+        x_ref = x_base.clone().requires_grad_(True)
+        ve_ref = ve_base.clone().requires_grad_(True)
+
+        rope_calls = []
+        sga_calls = []
+        bhtd_calls = []
+        func_calls = []
+
+        def spy_rope(x_in, c_in, s_in, *args, **kwargs):
+            rope_calls.append((tuple(x_in.shape), tuple(c_in.shape), tuple(s_in.shape), kwargs.get("scale"), kwargs.get("conj")))
+            return base_rope(x_in, c_in, s_in, *args, **kwargs)
+
+        def spy_sga(v_in, ve_in, g_in, *args, **kwargs):
+            sga_calls.append((tuple(v_in.shape), tuple(ve_in.shape), tuple(g_in.shape), kwargs.get("scale")))
+            return base_sga(v_in, ve_in, g_in, *args, **kwargs)
+
+        def spy_bhtd(q_in, k_in, v_in, *args, **kwargs):
+            bhtd_calls.append((tuple(q_in.shape), tuple(k_in.shape), tuple(v_in.shape)))
+            return orig_bhtd(q_in, k_in, v_in, *args, **kwargs)
+
+        def spy_func(q_in, k_in, v_in, *args, **kwargs):
+            func_calls.append((tuple(q_in.shape), tuple(k_in.shape), tuple(v_in.shape)))
+            return orig_func(q_in, k_in, v_in, *args, **kwargs)
+
+        # 1. Training forward + backward on fused BHTD pre-RoPE + sigmoid_gated_add path.
+        with monkeypatch.context() as mp:
+            mp.setattr(fa_mod, "USE_FA3", False)
+            mp.setattr(flash_attn, "USE_FA3", False)
+            mp.setattr(F, "rope_rms_norm", spy_rope, raising=False)
+            mp.setattr(F, "sigmoid_gated_add", spy_sga, raising=False)
+            mp.setattr(flash_attn, "flash_attn_bhtd", spy_bhtd)
+            mp.setattr(flash_attn, "flash_attn_func", spy_func)
+
+            y_fused = attn_fused(x_fused, ve_fused, (cos, sin), window_size, kv_cache=None)
+            (y_fused * dy).sum().backward()
+
+        assert len(sga_calls) == 1 and sga_calls[0][3] == 3.0
+        assert len(rope_calls) == 2
+        assert rope_calls[0] == ((B, n_head, T, head_dim), (1, 1, T, head_dim // 2), (1, 1, T, head_dim // 2), 1.2, True)
+        assert rope_calls[1] == ((B, n_kv_head, T, head_dim), (1, 1, T, head_dim // 2), (1, 1, T, head_dim // 2), 1.2, True)
+        assert bhtd_calls == [((B, n_head, T, head_dim), (B, n_kv_head, T, head_dim), (B, n_kv_head, T, head_dim))]
+        assert func_calls == []
+
+        # 2. Unfused (B, T, H, D) reference forward + backward.
+        with monkeypatch.context() as mp:
+            mp.delattr(F, "rope_rms_norm", raising=False)
+            mp.delattr(F, "sigmoid_gated_add", raising=False)
+            mp.setattr(flash_attn, "flash_attn_bhtd", spy_bhtd)
+            mp.setattr(flash_attn, "flash_attn_func", spy_func)
+
+            y_ref = attn_ref(x_ref, ve_ref, (cos, sin), window_size, kv_cache=None)
+            (y_ref * dy).sum().backward()
+
+        assert len(bhtd_calls) == 1
+        assert len(func_calls) == 1
+
+        checks = [
+            ("out", y_fused, y_ref),
+            ("dx", x_fused.grad, x_ref.grad),
+            ("dve", ve_fused.grad, ve_ref.grad),
+        ]
+        for (name, p_f), (_, p_r) in zip(attn_fused.named_parameters(), attn_ref.named_parameters()):
+            checks.append((f"grad.{name}", p_f.grad, p_r.grad))
+        for label, got_t, ref_t in checks:
+            assert got_t is not None and ref_t is not None, f"Missing tensor for {label}"
+            max_diff = float((got_t - ref_t).abs().reshape(-1).max().item())
+            assert max_diff < 1e-5, f"Hq={n_head} Hkv={n_kv_head} w={window_size} {label} max_abs_diff={max_diff}"
+
+        # 3. KV-cache prefill + single-token decode must stay on (B, T, H, D) layout and match unfused + full-seq outputs.
+        cache_fused = KVCache(B, n_kv_head, 16, head_dim, num_layers=2, device="cpu", dtype=fire.float32)
+        cache_ref = KVCache(B, n_kv_head, 16, head_dim, num_layers=2, device="cpu", dtype=fire.float32)
+        t_pre = 8
+        kv_rope_calls = []
+        kv_bhtd_calls = []
+
+        def spy_kv_rope(x_in, c_in, s_in, *args, **kwargs):
+            kv_rope_calls.append((tuple(x_in.shape), tuple(c_in.shape)))
+            return base_rope(x_in, c_in, s_in, *args, **kwargs)
+
+        def spy_kv_bhtd(*args, **kwargs):
+            kv_bhtd_calls.append(args)
+            return orig_bhtd(*args, **kwargs)
+
+        with fire.no_grad():
+            x_pre = x_base[:, :t_pre].contiguous()
+            ve_pre = ve_base[:, :t_pre].contiguous()
+            cos_pre, sin_pre = cos[:, :t_pre], sin[:, :t_pre]
+            dec_steps = [
+                (
+                    x_base[:, t:t + 1].contiguous(),
+                    ve_base[:, t:t + 1].contiguous(),
+                    (cos[:, t:t + 1], sin[:, t:t + 1]),
+                )
+                for t in range(t_pre, t_pre + 2)
+            ]
+
+            with monkeypatch.context() as mp:
+                mp.setattr(F, "rope_rms_norm", spy_kv_rope, raising=False)
+                mp.setattr(F, "sigmoid_gated_add", base_sga, raising=False)
+                mp.setattr(flash_attn, "flash_attn_bhtd", spy_kv_bhtd)
+
+                y_pre_f = attn_fused(x_pre, ve_pre, (cos_pre, sin_pre), window_size, kv_cache=cache_fused)
+                dec_f = [
+                    attn_fused(x_t, ve_t, cs_t, window_size, kv_cache=cache_fused)
+                    for x_t, ve_t, cs_t in dec_steps
+                ]
+
+            with monkeypatch.context() as mp:
+                mp.delattr(F, "rope_rms_norm", raising=False)
+                mp.delattr(F, "sigmoid_gated_add", raising=False)
+
+                y_pre_r = attn_ref(x_pre, ve_pre, (cos_pre, sin_pre), window_size, kv_cache=cache_ref)
+                dec_r = [
+                    attn_ref(x_t, ve_t, cs_t, window_size, kv_cache=cache_ref)
+                    for x_t, ve_t, cs_t in dec_steps
+                ]
+
+        assert kv_bhtd_calls == [], "KV-cache inference must not take the training BHTD path"
+        assert kv_rope_calls[0] == ((B, t_pre, n_head, head_dim), (1, t_pre, 1, head_dim // 2))
+        assert kv_rope_calls[1] == ((B, t_pre, n_kv_head, head_dim), (1, t_pre, 1, head_dim // 2))
+        assert cache_fused.get_pos() == cache_ref.get_pos() == t_pre + 2
+
+        y_kv_f = fire.cat([y_pre_f] + dec_f, dim=1)
+        y_kv_r = fire.cat([y_pre_r] + dec_r, dim=1)
+        for label, a, b in (
+            ("kv_vs_ref", y_kv_f, y_kv_r),
+            ("kv_vs_train", y_kv_f, y_ref.detach()[:, :t_pre + 2]),
+            ("k_cache", cache_fused.k_cache[1, :, :t_pre + 2], cache_ref.k_cache[1, :, :t_pre + 2]),
+            ("v_cache", cache_fused.v_cache[1, :, :t_pre + 2], cache_ref.v_cache[1, :, :t_pre + 2]),
+        ):
+            max_diff = float((a - b).abs().reshape(-1).max().item())
+            assert max_diff < 1e-5, f"Hq={n_head} Hkv={n_kv_head} w={window_size} {label} max_abs_diff={max_diff}"

@@ -23,6 +23,7 @@ from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
 from nanochat.optim import MuonAdamW
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
+from nanochat import flash_attention as _flash_attention
 from nanochat.flash_attention import flash_attn
 
 @dataclass
@@ -106,41 +107,57 @@ class CausalSelfAttention(nn.Module):
         # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
         if ve is not None:
             ve = ve.view(B, T, self.n_kv_head, self.head_dim)
-            gate = 3 * fire.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))  # (B, T, n_kv_head), range (0, 3)
-            v = v + gate.unsqueeze(-1) * ve
+            gate_logits = self.ve_gate(x[..., :self.ve_gate_channels])  # (B, T, n_kv_head)
+            if hasattr(F, "sigmoid_gated_add"):
+                v = F.sigmoid_gated_add(v, ve, gate_logits, scale=3.0)
+            else:
+                gate = 3 * fire.sigmoid(gate_logits)  # range (0, 3)
+                v = v + gate.unsqueeze(-1) * ve
 
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
         cos, sin = cos_sin
-        if hasattr(F, "rope_rms_norm"):
-            q = F.rope_rms_norm(q, cos, sin, scale=1.2, conj=True)
-            k = F.rope_rms_norm(k, cos, sin, scale=1.2, conj=True)
+        use_fa3 = _flash_attention.USE_FA3 or getattr(flash_attn, "USE_FA3", False)
+        if kv_cache is None and hasattr(F, "rope_rms_norm") and not use_fa3:
+            # Pre-RoPE (B, H, T, D) training fast path: fuse transpose into rope_rms_norm output
+            cos_bhtd, sin_bhtd = cos.transpose(1, 2), sin.transpose(1, 2)
+            q = F.rope_rms_norm(q.transpose(1, 2), cos_bhtd, sin_bhtd, scale=1.2, conj=True)
+            k = F.rope_rms_norm(k.transpose(1, 2), cos_bhtd, sin_bhtd, scale=1.2, conj=True)
+            v = v.transpose(1, 2)
+            y = flash_attn.flash_attn_bhtd(q, k, v, causal=True, window_size=window_size)
+            y = y.transpose(1, 2).contiguous().view(B, T, -1)
         else:
-            q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
-            q, k = norm(q), norm(k) # QK norm
-            q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
-            k = k * 1.2
+            if hasattr(F, "rope_rms_norm"):
+                q = F.rope_rms_norm(q, cos, sin, scale=1.2, conj=True)
+                k = F.rope_rms_norm(k, cos, sin, scale=1.2, conj=True)
+            else:
+                q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
+                q, k = norm(q), norm(k) # QK norm
+                q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
+                k = k * 1.2
 
-        # Flash Attention (FA3 or SDPA fallback)
-        # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
-        if kv_cache is None:
-            # Training: causal attention with optional sliding window
-            y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)
-        else:
-            # Inference: use flash_attn_with_kvcache which handles cache management
-            k_cache, v_cache = kv_cache.get_layer_cache(self.layer_idx)
-            y = flash_attn.flash_attn_with_kvcache(
-                q, k_cache, v_cache,
-                k=k, v=v,
-                cache_seqlens=kv_cache.cache_seqlens,
-                causal=True,
-                window_size=window_size,
-            )
-            # Advance position after last layer processes
-            if self.layer_idx == kv_cache.n_layers - 1:
-                kv_cache.advance(T)
+            # Flash Attention (FA3 or SDPA fallback)
+            # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
+            if kv_cache is None:
+                # Training: causal attention with optional sliding window
+                y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+            else:
+                # Inference: use flash_attn_with_kvcache which handles cache management
+                k_cache, v_cache = kv_cache.get_layer_cache(self.layer_idx)
+                y = flash_attn.flash_attn_with_kvcache(
+                    q, k_cache, v_cache,
+                    k=k, v=v,
+                    cache_seqlens=kv_cache.cache_seqlens,
+                    causal=True,
+                    window_size=window_size,
+                )
+                # Advance position after last layer processes
+                if self.layer_idx == kv_cache.n_layers - 1:
+                    kv_cache.advance(T)
 
-        # Re-assemble the heads and project back to residual stream
-        y = y.contiguous().view(B, T, -1)
+            # Re-assemble the heads
+            y = y.contiguous().view(B, T, -1)
+
+        # Project back to residual stream
         y = self.c_proj(y)
         return y
 

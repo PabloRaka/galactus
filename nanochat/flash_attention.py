@@ -112,6 +112,32 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
     return y.transpose(1, 2)  # back to (B, T, H, D)
 
 
+def flash_attn_bhtd(q, k, v, causal=False, window_size=(-1, -1)):
+    """
+    Flash Attention for training with inputs and output already in (B, H, T, D) layout.
+
+    Args:
+        q, k, v: Tensors of shape (B, H, T, D)
+        causal: Whether to use causal masking
+        window_size: (left, right) sliding window. -1 means unlimited.
+
+    Returns:
+        Output tensor of shape (B, H, T, D)
+    """
+    if USE_FA3:
+        y = _fa3.flash_attn_func(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            causal=causal,
+            window_size=window_size,
+        )
+        return y.transpose(1, 2)
+
+    enable_gqa = q.size(1) != k.size(1)
+    return _sdpa_attention(q, k, v, window_size, enable_gqa)
+
+
 def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
                             causal=False, window_size=(-1, -1)):
     """
@@ -165,5 +191,7 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
 from types import SimpleNamespace
 flash_attn = SimpleNamespace(
     flash_attn_func=flash_attn_func,
+    flash_attn_bhtd=flash_attn_bhtd,
     flash_attn_with_kvcache=flash_attn_with_kvcache,
+    USE_FA3=USE_FA3,
 )

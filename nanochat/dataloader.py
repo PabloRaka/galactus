@@ -17,6 +17,7 @@ https://github.com/karpathy/nanochat/blob/3c3a3d7/nanochat/dataloader.py#L78-L11
 """
 
 import fire
+import numpy as np
 import pyarrow.parquet as pq
 
 from nanochat.common import get_dist_info
@@ -111,13 +112,14 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
     # This gives us contiguous views and a single HtoD transfer
     use_cuda = getattr(device, "type", str(device)) == "cuda"
-    row_buffer = fire.empty((B, row_capacity), dtype=fire.long) # for building rows without creating Python lists
+    row_np = np.empty((B, row_capacity), dtype=np.int64)
+    stage_np = np.empty(2 * B * T, dtype=np.int64)
+    in_np = stage_np[:B * T].reshape(B, T)
+    tgt_np = stage_np[B * T:].reshape(B, T)
     cpu_buffer = fire.empty(2 * B * T, dtype=fire.long) # staging area (CPU)
     if use_cuda:
         cpu_buffer = cpu_buffer.pin_memory()
     gpu_buffer = fire.empty(2 * B * T, dtype=fire.long, device=device) # on-device buffer
-    cpu_inputs = cpu_buffer[:B * T].view(B, T) # a few views into these buffers just for convenience
-    cpu_targets = cpu_buffer[B * T:].view(B, T)
     inputs = gpu_buffer[:B * T].view(B, T)
     targets = gpu_buffer[B * T:].view(B, T)
 
@@ -143,18 +145,19 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 if best_idx >= 0:
                     doc = doc_buffer.pop(best_idx)
                     doc_len = len(doc)
-                    row_buffer[row_idx, pos:pos + doc_len] = fire.tensor(doc, dtype=fire.long)
+                    row_np[row_idx, pos:pos + doc_len] = doc
                     pos += doc_len
                 else:
                     # No doc fits - crop shortest in buffer to fill remaining and minimize waste
                     shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                     doc = doc_buffer.pop(shortest_idx)
-                    row_buffer[row_idx, pos:pos + remaining] = fire.tensor(doc[:remaining], dtype=fire.long)
+                    row_np[row_idx, pos:pos + remaining] = doc[:remaining]
                     pos += remaining
 
         # Copy to pinned CPU buffer, then single HtoD transfer
-        cpu_inputs.copy_(row_buffer[:, :-1])
-        cpu_targets.copy_(row_buffer[:, 1:])
+        in_np[:] = row_np[:, :-1]
+        tgt_np[:] = row_np[:, 1:]
+        cpu_buffer.copy_(fire.from_numpy(stage_np))
 
         state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
 
