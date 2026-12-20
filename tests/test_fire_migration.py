@@ -730,3 +730,133 @@ runpy.run_module("scripts.chat_sft", run_name="__main__")
     assert all(math.isfinite(v) for v in losses), f"Found non-finite SFT loss: {losses}"
     bpb_vals = [float(m.group(1)) for m in re.finditer(r"Validation bpb: ([^\s]+)", res.stdout)]
     assert bpb_vals and all(math.isfinite(v) for v in bpb_vals), f"Non-finite SFT val bpb: {bpb_vals}"
+
+
+def test_flash_attn_sliding_window_matches_explicit_mask(monkeypatch):
+    """Verify native sliding-window SDPA matches explicit causal window mask in forward and backward (MHA and GQA)."""
+    import fire.nn.functional as F
+    from nanochat.flash_attention import flash_attn
+
+    B, T, D = 2, 16, 16
+    orig_sdpa = F.scaled_dot_product_attention
+    row = fire.arange(T).unsqueeze(1)
+    col = fire.arange(T).unsqueeze(0)
+
+    for Hq, Hkv in ((2, 2), (4, 2)):
+        enable_gqa = Hq != Hkv
+        for w in (0, 3, 7):
+            gen = fire.Generator().manual_seed(100 + Hq * 10 + w)
+            q = fire.randn((B, T, Hq, D), generator=gen, requires_grad=True)
+            k = fire.randn((B, T, Hkv, D), generator=gen, requires_grad=True)
+            v = fire.randn((B, T, Hkv, D), generator=gen, requires_grad=True)
+            q_ref = q.detach().clone().requires_grad_(True)
+            k_ref = k.detach().clone().requires_grad_(True)
+            v_ref = v.detach().clone().requires_grad_(True)
+            dy = fire.randn((B, T, Hq, D), generator=gen)
+
+            native_calls = []
+
+            def spy_sdpa(*args, **kwargs):
+                native_calls.append(kwargs)
+                return orig_sdpa(*args, **kwargs)
+
+            monkeypatch.setattr(F, "scaled_dot_product_attention", spy_sdpa)
+            try:
+                y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(w, 0))
+            finally:
+                monkeypatch.setattr(F, "scaled_dot_product_attention", orig_sdpa)
+
+            assert len(native_calls) == 1
+            assert native_calls[0].get("is_causal") is True
+            assert native_calls[0].get("window_size") == w + 1
+            assert native_calls[0].get("attn_mask") is None
+
+            mask = (col <= row) & ((row - col) <= w)
+            y_ref = orig_sdpa(
+                q_ref.transpose(1, 2),
+                k_ref.transpose(1, 2),
+                v_ref.transpose(1, 2),
+                attn_mask=mask,
+                enable_gqa=enable_gqa,
+            ).transpose(1, 2)
+
+            (y * dy).sum().backward()
+            (y_ref * dy).sum().backward()
+
+            for label, got_t, ref_t in (
+                ("out", y, y_ref),
+                ("dq", q.grad, q_ref.grad),
+                ("dk", k.grad, k_ref.grad),
+                ("dv", v.grad, v_ref.grad),
+            ):
+                assert got_t is not None and ref_t is not None, f"Missing tensor for {label}"
+                max_diff = float((got_t - ref_t).abs().reshape(-1).max().item())
+                assert max_diff < 1e-5, f"Hq={Hq} Hkv={Hkv} w={w} {label} max_abs_diff={max_diff}"
+
+
+def test_gpt_bf16_fused_block_forward_and_backward(monkeypatch):
+    """Verify BF16 fused GPT block forward/backward preserves BF16 residual stream and valid gradients."""
+    import fire.nn.functional as F
+    import nanochat.gpt as gpt_mod
+    from nanochat.gpt import GPT, GPTConfig
+
+    monkeypatch.setattr(gpt_mod, "COMPUTE_DTYPE", fire.bfloat16)
+
+    fire.manual_seed(42)
+    cfg = GPTConfig(
+        n_layer=2,
+        n_head=2,
+        n_kv_head=2,
+        n_embd=32,
+        sequence_len=16,
+        vocab_size=64,
+        window_pattern="SL",
+    )
+    model = GPT(cfg, device="cpu")
+    model.init_weights()
+
+    idx, targets = _sample_tokens(cfg.vocab_size, batch_size=2, seq_len=16, seed=77)
+
+    mix_calls = []
+    res_calls = []
+    if hasattr(F, "mix_rms_norm"):
+        orig_mix = F.mix_rms_norm
+
+        def spy_mix(stream, branch, scale_stream, scale_branch, *args, **kwargs):
+            mix_calls.append((stream.dtype, kwargs.get("out_dtype")))
+            return orig_mix(stream, branch, scale_stream, scale_branch, *args, **kwargs)
+
+        monkeypatch.setattr(F, "mix_rms_norm", spy_mix)
+    if hasattr(F, "residual_rms_norm"):
+        orig_res = F.residual_rms_norm
+
+        def spy_res(stream, branch, *args, **kwargs):
+            res_calls.append((stream.dtype, branch.dtype, kwargs.get("out_dtype")))
+            return orig_res(stream, branch, *args, **kwargs)
+
+        monkeypatch.setattr(F, "residual_rms_norm", spy_res)
+
+    loss = model(idx, targets)
+    assert fire.isfinite(loss).all(), f"Non-finite BF16 loss: {loss}"
+    assert float(loss.item()) > 0.0
+
+    if hasattr(F, "mix_rms_norm"):
+        assert mix_calls == [(fire.bfloat16, fire.bfloat16)] * cfg.n_layer
+    if hasattr(F, "residual_rms_norm"):
+        assert res_calls == [(fire.bfloat16, fire.bfloat16, fire.bfloat16)] * cfg.n_layer
+
+    loss.backward()
+
+    for name, param in model.named_parameters():
+        assert param.grad is not None, f"Missing gradient for {name}"
+        assert fire.isfinite(param.grad).all(), f"Non-finite gradient for {name}"
+        assert param.grad.dtype == param.dtype, f"Grad dtype mismatch for {name}: {param.grad.dtype} != {param.dtype}"
+
+    assert model.transformer.wte.weight.grad.dtype == fire.bfloat16
+    assert model.resid_lambdas.grad.dtype == fire.float32
+    assert model.x0_lambdas.grad.dtype == fire.float32
+    assert model.lm_head.weight.grad.dtype == fire.float32
+    for block in model.transformer.h:
+        assert block.attn.c_q.weight.grad.dtype == fire.float32
+        assert block.mlp.c_fc.weight.grad.dtype == fire.float32
+        assert block.mlp.c_proj.weight.grad.dtype == fire.float32

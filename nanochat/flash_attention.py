@@ -68,7 +68,13 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
             v = v[:, :, start:, :]
         return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa)
 
-    # Need explicit mask for sliding window/chunk inference
+    # Same-length sliding window via native Fire SDPA
+    if Tq == Tk and window >= 0:
+        return F.scaled_dot_product_attention(
+            q, k, v, is_causal=True, enable_gqa=enable_gqa, window_size=window + 1
+        )
+
+    # Need explicit mask for chunk inference (Tq != Tk)
     device = q.device
     # For chunk inference (Tq != Tk), is_causal is not aligned to cache position => build an explicit bool mask
     row_idx = (Tk - Tq) + fire.arange(Tq, device=device).unsqueeze(1)

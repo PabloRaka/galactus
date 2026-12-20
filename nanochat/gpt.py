@@ -111,10 +111,14 @@ class CausalSelfAttention(nn.Module):
 
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
         cos, sin = cos_sin
-        q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
-        q, k = norm(q), norm(k) # QK norm
-        q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
-        k = k * 1.2
+        if hasattr(F, "rope_rms_norm"):
+            q = F.rope_rms_norm(q, cos, sin, scale=1.2, conj=True)
+            k = F.rope_rms_norm(k, cos, sin, scale=1.2, conj=True)
+        else:
+            q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
+            q, k = norm(q), norm(k) # QK norm
+            q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
+            k = k * 1.2
 
         # Flash Attention (FA3 or SDPA fallback)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
@@ -156,7 +160,7 @@ class MLP(nn.Module):
                 return F.mlp_residual4(residual, proj)
             out = proj.float() * 4.0
             return residual + out if residual is not None else out
-        x = F.relu(x).square()
+        x = F.relu2(x) if hasattr(F, "relu2") else F.relu(x).square()
         x = self.c_proj(x)
         return residual + x if residual is not None else x
 
@@ -168,18 +172,18 @@ class Block(nn.Module):
         self.mlp = MLP(config, device=device)
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache, skip=None):
-        if COMPUTE_DTYPE == fire.float16:
+        if COMPUTE_DTYPE in (fire.float16, fire.bfloat16):
             if skip is not None and hasattr(F, "mix_rms_norm"):
-                x, attn_in = F.mix_rms_norm(x, skip[0], skip[1], skip[2], eps=1e-6, out_dtype=fire.float16)
+                x, attn_in = F.mix_rms_norm(x, skip[0], skip[1], skip[2], eps=1e-6, out_dtype=COMPUTE_DTYPE)
             else:
                 if skip is not None:
                     x = skip[1] * x + skip[2] * skip[0]
                 attn_in = norm(x).to(COMPUTE_DTYPE)
             attn_out = self.attn(attn_in, ve, cos_sin, window_size, kv_cache)
             if hasattr(F, "residual_rms_norm"):
-                x, mlp_in = F.residual_rms_norm(x, attn_out, eps=1e-6, out_dtype=fire.float16)
+                x, mlp_in = F.residual_rms_norm(x, attn_out, eps=1e-6, out_dtype=COMPUTE_DTYPE)
             else:
-                x = x + attn_out.float()
+                x = x + (attn_out.float() if x.dtype == fire.float32 else attn_out)
                 mlp_in = norm(x).to(COMPUTE_DTYPE)
             return self.mlp(mlp_in, residual=x)
         if skip is not None:
@@ -575,10 +579,10 @@ class GPT(nn.Module):
         n_layer = self.config.n_layer
         backout_layer = n_layer // 2  # cache at halfway point
         x_backout = None
-        use_fused_fp16 = COMPUTE_DTYPE == fire.float16 and hasattr(F, "mix_rms_norm")
+        use_fused_block = COMPUTE_DTYPE in (fire.float16, fire.bfloat16) and hasattr(F, "mix_rms_norm")
         for i, block in enumerate(self.transformer.h):
             ve = self.value_embeds[str(i)](idx).to(COMPUTE_DTYPE) if str(i) in self.value_embeds else None
-            if use_fused_fp16:
+            if use_fused_block:
                 skip = (x0, self.resid_lambdas[i], self.x0_lambdas[i])
                 x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, skip=skip)
             else:
