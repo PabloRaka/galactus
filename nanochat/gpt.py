@@ -151,9 +151,26 @@ class CausalSelfAttention(nn.Module):
                 v = v + gate.unsqueeze(-1) * ve
 
         # Apply Rotary Embeddings to queries and keys to get relative positional encoding
-        cos, sin = cos_sin
+        if len(cos_sin) == 3:
+            cos, sin, rope_seqlens = cos_sin
+        else:
+            cos, sin = cos_sin
+            rope_seqlens = None
         use_fa3 = _flash_attention.USE_FA3 or getattr(flash_attn, "USE_FA3", False)
-        if kv_cache is None and not use_fa3 and hasattr(F, "qk_rope_rms_norm"):
+        if kv_cache is not None and rope_seqlens is not None and not use_fa3 and hasattr(F, "qk_rope_rms_norm"):
+            q, k = F.qk_rope_rms_norm(q, k, cos, sin, scale=1.2, conj=True, cache_seqlens=rope_seqlens)
+            k_cache, v_cache = kv_cache.get_layer_cache(self.layer_idx)
+            y = flash_attn.flash_attn_with_kvcache(
+                q, k_cache, v_cache,
+                k=k, v=v,
+                cache_seqlens=kv_cache.cache_seqlens,
+                causal=True,
+                window_size=window_size,
+            )
+            if self.layer_idx == kv_cache.n_layers - 1:
+                kv_cache.advance(T)
+            y = y.contiguous().view(B, T, -1)
+        elif kv_cache is None and not use_fa3 and hasattr(F, "qk_rope_rms_norm"):
             # Dual QK-RoPE-RMSNorm in contiguous (B, T, H, D) with zero-copy transposed views into SDPA
             q, k = F.qk_rope_rms_norm(q, k, cos, sin, scale=1.2, conj=True)
             y = flash_attn.flash_attn_bhtd(
@@ -606,9 +623,20 @@ class GPT(nn.Module):
         assert T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T} > {self.cos.size(1)}"
         assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
         assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
-        # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
-        T0 = 0 if kv_cache is None else kv_cache.get_pos()
-        cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
+        # Use device-resident KV cache cursor on CUDA to avoid per-step host sync.
+        use_fa3 = _flash_attention.USE_FA3 or getattr(flash_attn, "USE_FA3", False)
+        use_device_rope_cursor = (
+            kv_cache is not None
+            and _is_cuda_tensor(idx)
+            and hasattr(kv_cache, "cache_seqlens")
+            and hasattr(F, "qk_rope_rms_norm")
+            and not use_fa3
+        )
+        if use_device_rope_cursor:
+            cos_sin = (self.cos, self.sin, kv_cache.cache_seqlens)
+        else:
+            T0 = 0 if kv_cache is None else kv_cache.get_pos()
+            cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
 
         # Embed the tokens
         use_embedding_cast = hasattr(F, "embedding_cast") and _is_cuda_tensor(idx)
@@ -626,17 +654,39 @@ class GPT(nn.Module):
             gate = self.smear_lambda.to(x.dtype) * fire.sigmoid(self.smear_gate(x[:, 1:, :24]))
             x = fire.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
         else:
-            # KV cache inference: read prev embedding from cache, store current for next step
-            x_pre_smear = kv_cache.prev_embedding
-            kv_cache.prev_embedding = x[:, -1:, :]
+            # KV cache inference: update prev_embedding in-place when buffer shape matches so
+            # CUDA Graph replay advances smear state without rebinding device pointers.
+            x_last = x[:, -1:, :]
             if T > 1:
-                # Prefill: apply smear to positions 1+, same as training
                 gate = self.smear_lambda.to(x.dtype) * fire.sigmoid(self.smear_gate(x[:, 1:, :24]))
                 x = fire.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
-            elif x_pre_smear is not None:
-                # Decode: single token, use cached prev embedding
-                gate = self.smear_lambda.to(x.dtype) * fire.sigmoid(self.smear_gate(x[:, :, :24]))
-                x = x + gate * x_pre_smear
+                if (
+                    kv_cache.prev_embedding is not None
+                    and tuple(kv_cache.prev_embedding.shape) == tuple(x_last.shape)
+                    and kv_cache.prev_embedding.dtype == x_last.dtype
+                ):
+                    kv_cache.prev_embedding.copy_(x_last)
+                else:
+                    kv_cache.prev_embedding = x_last.clone()
+                kv_cache.has_prev_embedding = True
+            else:
+                has_prev = getattr(kv_cache, "has_prev_embedding", kv_cache.prev_embedding is not None)
+                x_pre_smear = kv_cache.prev_embedding if has_prev else None
+                if x_pre_smear is not None:
+                    gate = self.smear_lambda.to(x.dtype) * fire.sigmoid(self.smear_gate(x[:, :, :24]))
+                    x_next = x + gate * x_pre_smear
+                    x_pre_smear.copy_(x_last)
+                    x = x_next
+                else:
+                    if (
+                        kv_cache.prev_embedding is not None
+                        and tuple(kv_cache.prev_embedding.shape) == tuple(x_last.shape)
+                        and kv_cache.prev_embedding.dtype == x_last.dtype
+                    ):
+                        kv_cache.prev_embedding.copy_(x_last)
+                    else:
+                        kv_cache.prev_embedding = x_last.clone()
+                    kv_cache.has_prev_embedding = True
 
         if COMPUTE_DTYPE == fire.float16:
             x = x.float()

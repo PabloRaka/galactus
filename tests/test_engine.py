@@ -264,3 +264,176 @@ def test_different_seeds_introduce_variation_when_temperature_nonzero():
 
     # Sanity check: sampling actually introduces variation
     assert len(outputs) > 1, "All seeds produced the same output which is statistically highly improbable."
+
+
+def test_engine_no_extra_forward_after_last_token():
+    """Engine must stop after yielding max_tokens without running an extra decode forward pass."""
+    class CountingModel(MockModel):
+        def __init__(self):
+            super().__init__()
+            self.forward_calls = 0
+
+        def forward(self, ids, kv_cache=None):
+            self.forward_calls += 1
+            return super().forward(ids, kv_cache=kv_cache)
+
+    prompt = [261, 72, 101, 108]
+    for max_tokens in (1, 4):
+        model = CountingModel()
+        engine = Engine(model, ByteTokenizer())
+        out = list(engine.generate(prompt, num_samples=2, max_tokens=max_tokens, temperature=0.0))
+        assert len(out) == max_tokens
+        assert model.forward_calls == max_tokens, (
+            f"Expected {max_tokens} forward calls (1 prefill + {max_tokens - 1} decode), got {model.forward_calls}"
+        )
+
+
+def test_engine_matches_gpt_generate_with_smear_and_sliding_window():
+    """Engine greedy decode with in-place smear + sliding-window KV cache matches GPT.generate exactly."""
+    from nanochat.gpt import GPT, GPTConfig
+
+    cfg = GPTConfig(
+        sequence_len=32,
+        vocab_size=64,
+        n_layer=2,
+        n_head=4,
+        n_kv_head=2,
+        n_embd=32,
+        window_pattern="SL",
+    )
+    model = GPT(cfg, device="cpu")
+    model.init_weights()
+    # Activate non-zero smear so prev_embedding state transitions are exercised across steps.
+    with fire.no_grad():
+        model.smear_lambda.fill_(0.25)
+        model.smear_gate.weight.fill_(0.1)
+
+    class SmallTok:
+        def encode_special(self, s):
+            return {"<|python_start|>": 100, "<|python_end|>": 101, "<|output_start|>": 102,
+                    "<|output_end|>": 103, "<|assistant_end|>": 104, "<|bos|>": 105}[s]
+        def get_bos_token_id(self):
+            return 105
+        def encode(self, s):
+            return [ord(c) % 50 for c in s]
+        def decode(self, toks):
+            return ""
+
+    engine = Engine(model, SmallTok())
+    for prompt in ([0, 1, 2, 3, 4], [0, 5, 6, 7]):
+        ref_tokens = list(model.generate(prompt, max_tokens=8, temperature=0.0))
+        eng_tokens = [col[0] for col, _ in engine.generate(prompt, num_samples=1, max_tokens=8, temperature=0.0)]
+        assert eng_tokens == ref_tokens, f"Engine decode mismatch for prompt {prompt}: {eng_tokens} != {ref_tokens}"
+
+
+def test_engine_cuda_graph_workspace_lifecycle_mocked(monkeypatch):
+    """Verify step-1 warmup -> step-2 capture+replay -> step-3+ replay -> reuse & early-break release."""
+    from types import SimpleNamespace
+    from nanochat.gpt import GPT, GPTConfig
+
+    cfg = GPTConfig(sequence_len=32, vocab_size=64, n_layer=2, n_head=4, n_kv_head=2, n_embd=32, window_pattern="SL")
+    model = GPT(cfg, device="cpu")
+    model.init_weights()
+    with fire.no_grad():
+        model.smear_lambda.fill_(0.2)
+        model.smear_gate.weight.fill_(0.05)
+
+    class SmallTok:
+        def encode_special(self, s):
+            return {"<|python_start|>": 100, "<|python_end|>": 101, "<|output_start|>": 102,
+                    "<|output_end|>": 103, "<|assistant_end|>": 104, "<|bos|>": 105}[s]
+        def get_bos_token_id(self):
+            return 105
+        def encode(self, s):
+            return [ord(c) % 50 for c in s]
+        def decode(self, toks):
+            return ""
+
+    events = []
+    engine = Engine(model, SmallTok())
+    real_forward = model.forward
+
+    class FakeCUDAGraph:
+        def __init__(self, device=None):
+            self.device = device
+            self.replays = 0
+            self._ws = None
+            events.append("new")
+
+        def replay(self):
+            self.replays += 1
+            events.append("replay")
+            ws = self._ws
+            out = real_forward(ws.ids_buf, kv_cache=ws.kv_cache)[:, -1, :]
+            ws.logits_buf.copy_(out)
+
+    class FakeCaptureCtx:
+        def __init__(self, g):
+            self._g = g
+            self._saved_seqlens = None
+            self._saved_prev = None
+            self._saved_k = None
+            self._saved_v = None
+
+        def __enter__(self):
+            events.append("capture_begin")
+            ws = next(iter(engine._decode_workspaces.values()))
+            self._g._ws = ws
+            self._saved_seqlens = ws.kv_cache.cache_seqlens.clone()
+            self._saved_prev = ws.kv_cache.prev_embedding.clone()
+            self._saved_k = ws.kv_cache.k_cache.clone()
+            self._saved_v = ws.kv_cache.v_cache.clone()
+            return self._g
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            # Emulate real CUDA stream capture where recording does not mutate GPU state until replay().
+            ws = self._g._ws
+            ws.kv_cache.cache_seqlens.copy_(self._saved_seqlens)
+            ws.kv_cache.prev_embedding.copy_(self._saved_prev)
+            ws.kv_cache.k_cache.copy_(self._saved_k)
+            ws.kv_cache.v_cache.copy_(self._saved_v)
+            events.append("capture_end")
+
+    fake_cuda = SimpleNamespace(
+        synchronize=lambda: events.append("sync"),
+        CUDAGraph=FakeCUDAGraph,
+        cuda_graph=FakeCaptureCtx,
+    )
+    monkeypatch.setattr(fire, "cuda", fake_cuda, raising=False)
+    monkeypatch.setattr(engine, "_can_use_cuda_graph", lambda _dev, _dt: True)
+
+    prompt1 = [0, 1, 2, 3, 4]
+    ref1 = list(model.generate(prompt1, max_tokens=5, temperature=0.0))
+    got1 = [col[0] for col, _ in engine.generate(prompt1, num_samples=1, max_tokens=5, temperature=0.0)]
+    assert got1 == ref1
+    # 5 generated tokens => 4 decode steps: step1 warmup, step2 capture+replay, step3 replay, step4 replay.
+    assert events == ["sync", "new", "capture_begin", "capture_end", "replay", "replay", "replay"]
+    ws = next(iter(engine._decode_workspaces.values()))
+    assert ws.captured is True and ws.in_use is False
+
+    # Second prompt reuses the already-captured graph immediately on decode step 1 with zero re-capture.
+    events.clear()
+    prompt2 = [0, 9, 10, 11]
+    ref2 = list(model.generate(prompt2, max_tokens=4, temperature=0.0))
+    got2 = [col[0] for col, _ in engine.generate(prompt2, num_samples=1, max_tokens=4, temperature=0.0)]
+    assert got2 == ref2
+    assert events == ["replay", "replay", "replay"]
+    assert ws.in_use is False
+
+    # Early generator break must release ws.in_use via finally.
+    gen = engine.generate(prompt2, num_samples=1, max_tokens=4, temperature=0.0)
+    next(gen)
+    gen.close()
+    assert ws.in_use is False
+
+    # In-place weight mutation (e.g. load_state_dict / init_weights) must invalidate signature and evict stale graph.
+    old_key = ws.key
+    with fire.no_grad():
+        model.smear_lambda.fill_(0.35)
+    events.clear()
+    ref3 = list(model.generate(prompt2, max_tokens=4, temperature=0.0))
+    got3 = [col[0] for col, _ in engine.generate(prompt2, num_samples=1, max_tokens=4, temperature=0.0)]
+    assert got3 == ref3
+    assert old_key not in engine._decode_workspaces
+    assert len(engine._decode_workspaces) == 1
+    assert events == ["sync", "new", "capture_begin", "capture_end", "replay", "replay"]
