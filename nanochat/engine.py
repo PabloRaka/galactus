@@ -13,6 +13,7 @@ The whole thing is made as efficient as possible.
 
 import fire
 import fire.nn.functional as F
+import inspect
 import signal
 import warnings
 from contextlib import contextmanager
@@ -209,6 +210,26 @@ class _DecodeGraphWorkspace:
         self.in_use = False
 
 
+def _cuda_graph_ctx():
+    if not hasattr(fire, "cuda"):
+        return None
+    return getattr(fire.cuda, "graph", None) or getattr(fire.cuda, "cuda_graph", None)
+
+
+def _forward_accepts_last_logits_only(forward_fn):
+    try:
+        sig = inspect.signature(forward_fn)
+    except (TypeError, ValueError):
+        return False
+    param = sig.parameters.get("last_logits_only")
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 class Engine:
 
     _MAX_GRAPH_WORKSPACES = 4
@@ -217,6 +238,7 @@ class Engine:
         self.model = model
         self.tokenizer = tokenizer # needed for tool use
         self._decode_workspaces = {}
+        self._supports_last_logits_only = _forward_accepts_last_logits_only(self.model.forward)
 
     def _can_use_cuda_graph(self, device, dtype):
         return (
@@ -224,10 +246,19 @@ class Engine:
             and dtype in (fire.float16, fire.bfloat16)
             and hasattr(fire, "cuda")
             and hasattr(fire.cuda, "CUDAGraph")
-            and hasattr(fire.cuda, "cuda_graph")
+            and _cuda_graph_ctx() is not None
             and isinstance(self.model, fire.nn.Module)
             and not getattr(flash_attn, "USE_FA3", False)
         )
+
+    def _forward_last_logits(self, ids, kv_cache):
+        if self._supports_last_logits_only:
+            out = self.model.forward(ids, kv_cache=kv_cache, last_logits_only=True)
+        else:
+            out = self.model.forward(ids, kv_cache=kv_cache)
+        if out.size(1) > 1:
+            return out[:, -1, :].clone()
+        return out[:, -1, :]
 
     def _tensor_graph_token(self, t):
         return (
@@ -310,8 +341,7 @@ class Engine:
                     **kv_model_kwargs,
                 )
                 ids = fire.tensor([tokens], dtype=fire.long, device=device)
-                logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
-                logits = logits[:, -1, :].expand(num_samples, -1)  # (num_samples, vocab_size)
+                logits = self._forward_last_logits(ids, kv_cache_prefill).expand(num_samples, -1)  # (num_samples, vocab_size)
 
                 kv_length_hint = (
                     (len(tokens) + max_tokens)
@@ -410,15 +440,16 @@ class Engine:
                             ws.graph.replay()
                             logits = ws.logits_buf
                         elif not ws.failed and not ws.warmup_done:
-                            ws.logits_buf.copy_(self.model.forward(ws.ids_buf, kv_cache=ws.kv_cache)[:, -1, :])
+                            ws.logits_buf.copy_(self._forward_last_logits(ws.ids_buf, ws.kv_cache))
                             ws.warmup_done = True
                             logits = ws.logits_buf
                         elif not ws.failed:
                             try:
                                 fire.cuda.synchronize()
                                 ws.graph = fire.cuda.CUDAGraph(device=device)
-                                with fire.cuda.cuda_graph(ws.graph):
-                                    ws.logits_buf.copy_(self.model.forward(ws.ids_buf, kv_cache=ws.kv_cache)[:, -1, :])
+                                graph_ctx = _cuda_graph_ctx()
+                                with graph_ctx(ws.graph):
+                                    ws.logits_buf.copy_(self._forward_last_logits(ws.ids_buf, ws.kv_cache))
                                 ws.graph.replay()
                                 ws.captured = True
                                 logits = ws.logits_buf
@@ -426,13 +457,13 @@ class Engine:
                                 ws.failed = True
                                 ws.graph = None
                                 ws.captured = False
-                                ws.logits_buf.copy_(self.model.forward(ws.ids_buf, kv_cache=ws.kv_cache)[:, -1, :])
+                                ws.logits_buf.copy_(self._forward_last_logits(ws.ids_buf, ws.kv_cache))
                                 logits = ws.logits_buf
                         else:
-                            ws.logits_buf.copy_(self.model.forward(ws.ids_buf, kv_cache=ws.kv_cache)[:, -1, :])
+                            ws.logits_buf.copy_(self._forward_last_logits(ws.ids_buf, ws.kv_cache))
                             logits = ws.logits_buf
                     else:
-                        logits = self.model.forward(step_ids, kv_cache=kv_cache_decode)[:, -1, :]  # (B, vocab_size)
+                        logits = self._forward_last_logits(step_ids, kv_cache_decode)  # (B, vocab_size)
         finally:
             if ws is not None:
                 ws.in_use = False

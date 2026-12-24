@@ -437,3 +437,204 @@ def test_engine_cuda_graph_workspace_lifecycle_mocked(monkeypatch):
     assert old_key not in engine._decode_workspaces
     assert len(engine._decode_workspaces) == 1
     assert events == ["sync", "new", "capture_begin", "capture_end", "replay", "replay"]
+
+
+def test_gpt_forward_last_logits_only_parity_and_kv_cache():
+    """Prefill with last_logits_only=True matches full forward[:, -1:, :] and KVCache state exactly."""
+    from nanochat.gpt import GPT, GPTConfig
+
+    fire.manual_seed(7)
+    cfg = GPTConfig(
+        sequence_len=32,
+        vocab_size=50,
+        n_layer=4,
+        n_head=4,
+        n_kv_head=2,
+        n_embd=32,
+        window_pattern="SSSL",
+    )
+    model = GPT(cfg, device="cpu")
+    model.init_weights()
+    with fire.no_grad():
+        model.smear_lambda.fill_(0.3)
+        model.smear_gate.weight.fill_(0.15)
+        model.backout_lambda.fill_(0.25)
+        for block in model.transformer.h:
+            fire.nn.init.uniform_(block.attn.c_proj.weight, -0.05, 0.05)
+            fire.nn.init.uniform_(block.mlp.c_proj.weight, -0.05, 0.05)
+
+    B, T = 2, 10
+    idx = fire.tensor(
+        [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 3, 5, 7, 9, 11, 13, 15, 17, 19]],
+        dtype=fire.long,
+        device="cpu",
+    )
+    kv_kwargs = dict(
+        batch_size=B,
+        num_heads=cfg.n_kv_head,
+        seq_len=16,
+        head_dim=cfg.n_embd // cfg.n_head,
+        num_layers=cfg.n_layer,
+        device="cpu",
+        dtype=model.cos.dtype,
+    )
+    kv_full = KVCache(**kv_kwargs)
+    kv_last = KVCache(**kv_kwargs)
+
+    with fire.inference_mode():
+        logits_full = model.forward(idx, kv_cache=kv_full, last_logits_only=False)
+        logits_last = model.forward(idx, kv_cache=kv_last, last_logits_only=True)
+
+    assert tuple(logits_last.shape) == (B, 1, cfg.vocab_size)
+    assert (logits_last - logits_full[:, -1:, :]).abs().reshape(-1).max().item() == 0.0
+    assert (kv_last.k_cache - kv_full.k_cache).abs().reshape(-1).max().item() == 0.0
+    assert (kv_last.v_cache - kv_full.v_cache).abs().reshape(-1).max().item() == 0.0
+    assert kv_last.cache_seqlens.tolist() == kv_full.cache_seqlens.tolist()
+    assert kv_last.prev_embedding is not None and kv_full.prev_embedding is not None
+    assert (kv_last.prev_embedding - kv_full.prev_embedding).abs().reshape(-1).max().item() == 0.0
+
+    # Also verify no-cache forward (used by GPT.generate) matches exactly.
+    with fire.inference_mode():
+        nocache_full = model.forward(idx, last_logits_only=False)
+        nocache_last = model.forward(idx, last_logits_only=True)
+    assert tuple(nocache_last.shape) == (B, 1, cfg.vocab_size)
+    assert (nocache_last - nocache_full[:, -1:, :]).abs().reshape(-1).max().item() == 0.0
+
+    # Verify Engine detects both explicit last_logits_only and **kwargs forwarding subclasses.
+    class KwargsGPT(GPT):
+        def __init__(self, config):
+            super().__init__(config, device="cpu")
+            self.seen_last_logits_only = []
+
+        def forward(self, idx, kv_cache=None, **kwargs):
+            self.seen_last_logits_only.append(kwargs.get("last_logits_only"))
+            return super().forward(idx, kv_cache=kv_cache, **kwargs)
+
+    kw_model = KwargsGPT(cfg)
+    kw_model.init_weights()
+    kw_engine = Engine(kw_model, ByteTokenizer())
+    assert kw_engine._supports_last_logits_only is True
+    with fire.inference_mode():
+        kw_out = kw_engine._forward_last_logits(idx[:1], kv_cache=None)
+    assert tuple(kw_out.shape) == (1, cfg.vocab_size)
+    assert kw_model.seen_last_logits_only == [True]
+
+
+def test_engine_cuda_graph_with_graph_only_api(monkeypatch):
+    """Engine must capture and replay CUDAGraph when fire.cuda exposes only graph (without cuda_graph)."""
+    from nanochat.flash_attention import flash_attn
+    from nanochat.gpt import GPT, GPTConfig
+
+    cfg = GPTConfig(sequence_len=32, vocab_size=64, n_layer=2, n_head=4, n_kv_head=2, n_embd=32, window_pattern="SL")
+    model = GPT(cfg, device="cpu")
+    model.init_weights()
+    with fire.no_grad():
+        model.smear_lambda.fill_(0.2)
+        model.smear_gate.weight.fill_(0.05)
+
+    class SmallTok:
+        def encode_special(self, s):
+            return {"<|python_start|>": 100, "<|python_end|>": 101, "<|output_start|>": 102,
+                    "<|output_end|>": 103, "<|assistant_end|>": 104, "<|bos|>": 105}[s]
+        def get_bos_token_id(self):
+            return 105
+        def encode(self, s):
+            return [ord(c) % 50 for c in s]
+        def decode(self, toks):
+            return ""
+
+    events = []
+    engine = Engine(model, SmallTok())
+    real_forward = model.forward
+
+    class FakeCUDAGraph:
+        def __init__(self, device=None):
+            self.device = device
+            self._ws = None
+            events.append("new")
+
+        def replay(self):
+            events.append("replay")
+            ws = self._ws
+            out = real_forward(ws.ids_buf, kv_cache=ws.kv_cache, last_logits_only=True)[:, -1, :]
+            ws.logits_buf.copy_(out)
+
+    class FakeCaptureCtx:
+        def __init__(self, g):
+            self._g = g
+            self._saved_seqlens = None
+            self._saved_prev = None
+            self._saved_k = None
+            self._saved_v = None
+
+        def __enter__(self):
+            events.append("capture_begin")
+            ws = next(iter(engine._decode_workspaces.values()))
+            self._g._ws = ws
+            self._saved_seqlens = ws.kv_cache.cache_seqlens.clone()
+            self._saved_prev = ws.kv_cache.prev_embedding.clone()
+            self._saved_k = ws.kv_cache.k_cache.clone()
+            self._saved_v = ws.kv_cache.v_cache.clone()
+            return self._g
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            ws = self._g._ws
+            ws.kv_cache.cache_seqlens.copy_(self._saved_seqlens)
+            ws.kv_cache.prev_embedding.copy_(self._saved_prev)
+            ws.kv_cache.k_cache.copy_(self._saved_k)
+            ws.kv_cache.v_cache.copy_(self._saved_v)
+            events.append("capture_end")
+
+    monkeypatch.setattr(flash_attn, "USE_FA3", False, raising=False)
+    monkeypatch.setattr(fire.cuda, "synchronize", lambda: events.append("sync"), raising=False)
+    monkeypatch.setattr(fire.cuda, "CUDAGraph", FakeCUDAGraph, raising=False)
+    monkeypatch.setattr(fire.cuda, "graph", FakeCaptureCtx, raising=False)
+    monkeypatch.delattr(fire.cuda, "cuda_graph", raising=False)
+
+    assert not hasattr(fire.cuda, "cuda_graph")
+    assert engine._can_use_cuda_graph("cuda:0", fire.float16) is True
+    assert engine._can_use_cuda_graph("cuda:0", fire.bfloat16) is True
+
+    monkeypatch.setattr(engine, "_can_use_cuda_graph", lambda _dev, _dt: True)
+    prompt = [0, 1, 2, 3, 4]
+    ref = list(model.generate(prompt, max_tokens=5, temperature=0.0))
+    got = [col[0] for col, _ in engine.generate(prompt, num_samples=1, max_tokens=5, temperature=0.0)]
+    assert got == ref
+    assert events == ["sync", "new", "capture_begin", "capture_end", "replay", "replay", "replay"]
+    ws = next(iter(engine._decode_workspaces.values()))
+    assert ws.captured is True and ws.in_use is False
+
+    monkeypatch.delattr(fire.cuda, "graph", raising=False)
+    assert Engine._can_use_cuda_graph(engine, "cuda:0", fire.float16) is False
+
+
+def test_engine_forward_last_logits_detaches_legacy_prefill_buffer():
+    """Models without last_logits_only must return a detached (B, V) tensor rather than pinning (B, T, V)."""
+    class LegacyModel(MockModel):
+        def __init__(self, vocab_size=32):
+            super().__init__(vocab_size=vocab_size)
+            self.last_full_logits = None
+
+        def forward(self, ids, kv_cache=None):
+            B, T = ids.shape
+            if kv_cache is not None:
+                kv_cache.advance(T)
+            full = fire.arange(B * T * self.vocab_size, dtype=fire.float32).reshape(B, T, self.vocab_size)
+            self.last_full_logits = full
+            return full
+
+    model = LegacyModel(vocab_size=32)
+    engine = Engine(model, ByteTokenizer())
+    assert engine._supports_last_logits_only is False
+
+    ids_prefill = fire.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]], dtype=fire.long)
+    out = engine._forward_last_logits(ids_prefill, kv_cache=None)
+    assert tuple(out.shape) == (2, 32)
+    assert (out - model.last_full_logits[:, -1, :]).abs().reshape(-1).max().item() == 0.0
+    assert out.storage_id != model.last_full_logits.storage_id
+
+    ids_decode = fire.tensor([[1], [6]], dtype=fire.long)
+    out_decode = engine._forward_last_logits(ids_decode, kv_cache=None)
+    assert tuple(out_decode.shape) == (2, 32)
+    assert (out_decode - model.last_full_logits[:, -1, :]).abs().reshape(-1).max().item() == 0.0
+

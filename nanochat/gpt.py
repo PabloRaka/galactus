@@ -616,7 +616,7 @@ class GPT(nn.Module):
             fire.optim.install_multi_muon(optimizer, grad_scale_getter=gs_getter)
         return optimizer
 
-    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
+    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean', last_logits_only=False):
         B, T = idx.size()
 
         # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
@@ -712,6 +712,10 @@ class GPT(nn.Module):
                 x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
             if i == backout_layer:
                 x_backout = x
+        if last_logits_only and targets is None and x.size(1) > 1:
+            x = x[:, -1:, :].contiguous()
+            if x_backout is not None:
+                x_backout = x_backout[:, -1:, :].contiguous()
         # Subtract mid-layer residual to remove low-level features before logit projection
         if x_backout is not None and use_fused_block:
             _, x = F.mix_rms_norm(x, x_backout, self.backout_one, -self.backout_lambda[0], eps=1e-6, out_dtype=COMPUTE_DTYPE)
@@ -771,7 +775,7 @@ class GPT(nn.Module):
         ids = fire.tensor([tokens], dtype=fire.long, device=device) # add batch dim
         for _ in range(max_tokens):
             with fire.inference_mode():
-                logits = self.forward(ids) # (B, T, vocab_size)
+                logits = self.forward(ids, last_logits_only=True) # (B, 1, vocab_size)
                 logits = logits[:, -1, :] # (B, vocab_size)
                 if top_k is not None and top_k > 0:
                     v, _ = fire.topk(logits, min(top_k, logits.size(-1)))
